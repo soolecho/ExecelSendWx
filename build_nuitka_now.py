@@ -13,6 +13,13 @@ import sys
 import subprocess
 from datetime import datetime
 
+# Windows 控制台/CI 默认编码可能不是 UTF-8，打印中文文件名会抛 UnicodeEncodeError
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 PROJECT = os.path.dirname(os.path.abspath(__file__))
 os.chdir(PROJECT)
 

@@ -91,6 +91,8 @@ jobs:
       - name: Nuitka 打包主程序
         env:
           NUITKA_JOBS: "3"
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: python build_nuitka_now.py
 
       - name: 导入签名证书（可选）
