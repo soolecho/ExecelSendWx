@@ -309,6 +309,24 @@ class AgentWeChatClient:
                 return found
         raise AgentWeChatError(f"Agent WeChat 找不到联系人或群：{name}")
 
+    def list_groups(self, limit: int = 200) -> List[dict]:
+        """群列表（含群 ID，形如 xxx@chatroom）。"""
+        return self._items(self._request(
+            "GET", self._api(f"/groups?limit={int(limit)}")))
+
+    def list_threads(self, limit: int = 200) -> List[dict]:
+        """最近会话列表（群聊 + 联系人）。"""
+        return self._items(self._request(
+            "GET", self._api(f"/threads?limit={int(limit)}")))
+
+    def search_contacts(self, keyword: str = "",
+                        limit: int = 100) -> List[dict]:
+        """按名称搜索联系人/会话。"""
+        query = urllib.parse.urlencode(
+            {"search": str(keyword or ""), "limit": int(limit)})
+        return self._items(self._request(
+            "GET", self._api(f"/contacts?{query}")))
+
     def list_members(self, thread_id: str, search: str = "") -> List[dict]:
         if not search and thread_id in self._member_cache:
             return self._member_cache[thread_id]

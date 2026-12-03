@@ -1,0 +1,31 @@
+# GitHub Actions 打包依赖（与本地已验证版本保持一致）
+# GUI
+PyQt6==6.11.0
+PyQt6-Qt6==6.11.1
+PyQt6-sip==13.11.1
+
+# 打包工具
+Nuitka==4.1.3
+zstandard==0.25.0
+
+# 表格与网络
+python-calamine==0.8.2
+openpyxl==3.1.5
+requests==2.31.0
+
+# 微信 UIA 自动化
+comtypes==1.4.16
+uiautomation==2.0.29
+pywin32==312
+winsdk==1.0.0b10
+
+# wechatauto 运行时依赖
+cryptography==50.0.2
+pillow==10.3.0
+numpy==2.4.4
+opencv-python==4.13.0.92
+pyautogui==0.9.54
+pyperclip==1.11.0
+psutil==7.2.2
+imageio-ffmpeg==0.6.0
+colorama==0.4.6

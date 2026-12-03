@@ -109,6 +109,9 @@ main{padding:14px;max-width:920px;margin:0 auto}
 .gp .progress{margin:0}
 .gp .progress>i.indet{width:100%;opacity:.5}
 .badge{font-size:11px;padding:1px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent)}
+/* 连续曲率圆角：Chrome 已支持；不支持的浏览器自动退回普通圆角 */
+.card,.login-card,.modal .sheet,.stat,.logbox,.names,.progress,
+.tabs button,.chip,button,input,select,textarea{corner-shape:squircle}
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:60;
   display:flex;align-items:flex-start;justify-content:center;padding:18px;overflow:auto}
 .modal .sheet{background:var(--card);border:1px solid var(--line);border-radius:16px;

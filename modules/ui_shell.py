@@ -115,26 +115,61 @@ def colorize_log(text: str, colors: Optional[Dict[str, str]] = None) -> str:
     return esc
 
 
+def squircle_path(rect: QRectF, radius: float,
+                  exponent: float = 4.5, steps: int = 10) -> QPainterPath:
+    """连续曲率圆角路径（超椭圆 / squircle）。
+
+    普通圆角是「直线 + 1/4 圆弧」，接缝处曲率从 0 突跳到 1/r，所以看起来偏硬；
+    超椭圆 |x|^n + |y|^n = 1（n≈4~5）在端点处曲率为 0，曲率连续增长，
+    与 iOS 图标、Figma「圆角平滑」是同一思路。无法使用该特性的控件仍可退回
+    addRoundedRect，这里是 UI 主面板 / 胶囊按钮的统一入口。
+    """
+    path = QPainterPath()
+    r = max(0.0, min(float(radius),
+                     rect.width() / 2.0, rect.height() / 2.0))
+    if r <= 0.5 or rect.width() <= 1.0 or rect.height() <= 1.0:
+        path.addRect(rect)
+        return path
+
+    power = 2.0 / max(2.0, float(exponent))
+    left, top = rect.left(), rect.top()
+    right, bottom = rect.right(), rect.bottom()
+    half = math.pi / 2.0
+
+    def corner(cx, cy, sx, sy, start, end):
+        points = []
+        for index in range(steps + 1):
+            t = start + (end - start) * index / steps
+            x = cx + sx * r * (abs(math.cos(t)) ** power)
+            y = cy + sy * r * (abs(math.sin(t)) ** power)
+            points.append((x, y))
+        return points
+
+    def add(points):
+        for x, y in points:
+            path.lineTo(x, y)
+
+    path.moveTo(left + r, top)
+    path.lineTo(right - r, top)
+    add(corner(right - r, top + r, 1, -1, half, 0.0)[1:])
+    path.lineTo(right, bottom - r)
+    add(corner(right - r, bottom - r, 1, 1, 0.0, half)[1:])
+    path.lineTo(left + r, bottom)
+    add(corner(left + r, bottom - r, -1, 1, half, 0.0)[1:])
+    path.lineTo(left, top + r)
+    add(corner(left + r, top + r, -1, -1, 0.0, half)[1:])
+    path.closeSubpath()
+    return path
+
+
 def paint_glass(painter: QPainter,
                 rect: QRectF,
                 radius: float = 14.0,
                 strong: bool = False) -> None:
-    """在给定矩形内绘制玻璃面板（半透明底 + 顶部高光 + 细描边）。"""
+    """在给定矩形内绘制面板：浅色平涂底 + 1px 细描边（线性极简风格）。"""
     c = _colors()
-    path = QPainterPath()
-    path.addRoundedRect(rect, radius, radius)
+    path = squircle_path(rect, radius)
     painter.fillPath(path, ui_theme.qcolor(c["glass_strong" if strong else "glass"]))
-
-    # 顶部到中部的白色高光，模拟磨砂玻璃受光面
-    grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-    top = ui_theme.qcolor(c["glass_sheen"])
-    mid = QColor(top)
-    mid.setAlpha(0)
-    bottom = QColor(255, 255, 255, 0)
-    grad.setColorAt(0.0, top)
-    grad.setColorAt(0.45, mid)
-    grad.setColorAt(1.0, bottom)
-    painter.fillPath(path, QBrush(grad))
 
     pen = QPen(ui_theme.qcolor(c["glass_border"]))
     pen.setWidthF(1.0)
@@ -277,21 +312,49 @@ def _mix(a: QColor, b: QColor, t: float) -> QColor:
     )
 
 
-class SectionChip(QPushButton):
-    """小节按钮（小号胶囊）：未选中为幽灵态，悬停浅色，选中渐变换色 + 按下回弹。"""
+# 三级小节图标：未选中时胶囊只显示图标，选中后展开「图标 + 文字」。
+# 新增小节时若忘记登记，会退回「•」占位，不影响功能。
+SECTION_ICONS: Dict[str, str] = {
+    # 数据发送
+    "source": "📄", "filter": "🔍", "persons": "👥",
+    "send": "📤", "mapping": "🔗", "precheck": "✅", "control": "🎛",
+    # 定时发送
+    "list": "📋", "save": "💾", "base": "🧾",
+    "repeat": "🔁", "content": "✉️", "lock": "🔒", "action": "♻️",
+    # 监控轮询
+    "recv": "📥", "time": "⏱",
+    # 全量设置
+    "theme": "🎨", "rhythm": "⏱", "at_layout": "📣", "notification": "🔔",
+    "agent_api": "🤖", "web": "🌐", "standby": "🌙",
+}
 
-    def __init__(self, key: str, label: str, width: int,
-                 parent: Optional[QWidget] = None):
-        super().__init__(label, parent)
+
+class SectionChip(QPushButton):
+    """三级小节胶囊：未选中只显示图标，选中后展开「图标 + 文字」。
+
+    一排小节因此能压在窄窗口内，同时当前小节始终能看到名字；
+    选中态为浅色底 + 细描边，不再整块填满强调色。
+    """
+
+    COLLAPSED_WIDTH = 40
+
+    def __init__(self, key: str, icon: str, label: str,
+                 expanded_width: int, parent: Optional[QWidget] = None):
+        super().__init__("", parent)
         self.key = key
+        self._icon = str(icon or "•")
+        self._label = str(label or "")
+        self._collapsed_w = self.COLLAPSED_WIDTH
+        self._expanded_w = max(self._collapsed_w, int(expanded_width))
         self.setCheckable(True)
-        self.setFixedSize(int(width), 26)
+        self.setFixedSize(self._collapsed_w, 26)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setToolTip(f"{label}（再次点击可收起）")
         self._t = 0.0       # 选中过渡 0→1
         self._hover = 0.0
         self._press = 0.0
+        self._expand_t = 0.0
 
         self._sel_anim = self._make_anim(220, QEasingCurve.Type.OutCubic,
                                          self._set_t)
@@ -299,6 +362,8 @@ class SectionChip(QPushButton):
                                            self._set_hover)
         self._press_anim = self._make_anim(150, QEasingCurve.Type.OutBack,
                                            self._set_press)
+        self._expand_anim = self._make_anim(220, QEasingCurve.Type.OutCubic,
+                                            self._set_expand_t)
 
     def _make_anim(self, duration: int, curve, slot) -> QVariantAnimation:
         anim = QVariantAnimation(self)
@@ -319,6 +384,13 @@ class SectionChip(QPushButton):
         self._press = float(value)
         self.update()
 
+    def _set_expand_t(self, value) -> None:
+        self._expand_t = float(value)
+        width = round(self._collapsed_w
+                      + (self._expanded_w - self._collapsed_w) * self._expand_t)
+        self.setFixedWidth(max(self._collapsed_w, int(width)))
+        self.update()
+
     def _run(self, anim: QVariantAnimation, start: float, end: float) -> None:
         anim.stop()
         anim.setStartValue(float(start))
@@ -332,9 +404,11 @@ class SectionChip(QPushButton):
 
     # ---- 状态 ----
     def setChecked(self, checked: bool) -> None:
-        """选中态变化走动画（而不是瞬间跳色）。"""
+        """选中态变化走动画（背景色与宽度一起过渡）。"""
         super().setChecked(checked)
-        self._run(self._sel_anim, self._t, 1.0 if checked else 0.0)
+        target = 1.0 if checked else 0.0
+        self._run(self._sel_anim, self._t, target)
+        self._run(self._expand_anim, self._expand_t, target)
 
     def enterEvent(self, event):
         self._run(self._hover_anim, self._hover, 1.0)
@@ -373,127 +447,70 @@ class SectionChip(QPushButton):
         hover = self._hover
         accent = ui_theme.qcolor(c["accent"])
         soft = ui_theme.qcolor(c["accent_soft"])
-        text = ui_theme.qcolor(c["text"])
+        border = ui_theme.qcolor(c["glass_border"])
+        hover_bg = ui_theme.qcolor(c["hover"])
+        muted = ui_theme.qcolor(c["muted"])
 
-        path = QPainterPath()
-        path.addRoundedRect(rect, radius, radius)
-
-        # 幽灵按钮：平时无底色，悬停浅色描边，选中整块强调色填充（渐变过渡）
+        path = squircle_path(rect, radius)
         if t > 0.01:
-            p.fillPath(path, _mix(soft, accent, t))
-            pen = QPen(accent)
+            p.fillPath(path, _mix(hover_bg, soft, t))
+            pen = QPen(_mix(border, accent, t))
             pen.setWidthF(1.0)
             p.setPen(pen)
             p.drawPath(path)
-            sheen = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-            sheen.setColorAt(0.0, QColor(255, 255, 255, int(52 * t)))
-            sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-            p.fillPath(path, QBrush(sheen))
         elif hover > 0.01:
-            bg = QColor(soft)
-            bg.setAlpha(int(round(255 * 0.75 * hover)))
+            bg = QColor(hover_bg)
+            bg.setAlpha(int(round(255 * 0.85 * hover)))
             p.fillPath(path, bg)
-            edge = QColor(accent)
-            edge.setAlpha(int(round(105 * hover)))
+            edge = QColor(border)
+            edge.setAlpha(int(round(255 * hover)))
             pen = QPen(edge)
             pen.setWidthF(1.0)
             p.setPen(pen)
             p.drawPath(path)
 
-        font = self._chip_font()
-        if t > 0.35:
-            font.setBold(True)
-        p.setFont(font)
-        base_text = _mix(text, accent, 0.5 * hover) if t < 0.3 else text
-        p.setPen(QPen(_mix(base_text, QColor("#ffffff"), t)))
-        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.text())
-
-
-class GroupChip(SectionChip):
-    """分组胶囊：一个胶囊代表一个分组。
-
-    - 该组含当前展开的小节时染强调色（一眼看出内容属于哪一组）；
-    - 右侧小三角随展开状态旋转（收起 ▸ / 展开 ▾）；
-    - 点击展开该组的小节行，再次点击收起（只收起小节行，不影响内容）。
-    """
-
-    def __init__(self, key: str, title: str, width: int,
-                 parent: Optional[QWidget] = None):
-        super().__init__(key, title, width, parent)
-        self._open_t = 0.0
-        self._open_anim = self._make_anim(200, QEasingCurve.Type.OutCubic,
-                                          self._set_open_t)
-        self.setToolTip(f"{title}（点击展开 / 收起该组小节）")
-
-    def _set_open_t(self, value) -> None:
-        self._open_t = float(value)
-        self.update()
-
-    def set_open(self, opened: bool) -> None:
-        self._run(self._open_anim, self._open_t, 1.0 if opened else 0.0)
-
-    def paintEvent(self, event):
-        c = _colors()
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        radius = rect.height() / 2.0
-
-        t = self._t          # 当前分组是否含激活小节
-        hover = self._hover
-        accent = ui_theme.qcolor(c["accent"])
-        soft = ui_theme.qcolor(c["accent_soft"])
-        border = ui_theme.qcolor(c["glass_border"])
-        muted = ui_theme.qcolor(c["muted"])
-        strong = ui_theme.qcolor(c["glass_strong"])
-
-        fill = _mix(strong, soft, t)
-        if hover > 0.01:
-            fill = _mix(fill, soft, 0.45 * hover)
-        edge = _mix(border, accent, max(t, 0.55 * hover))
-
-        path = QPainterPath()
-        path.addRoundedRect(rect, radius, radius)
-        p.fillPath(path, fill)
-        pen = QPen(edge)
-        pen.setWidthF(1.0)
-        p.setPen(pen)
-        p.drawPath(path)
-
-        font = self._chip_font()
-        font.setBold(True)
-        p.setFont(font)
+        icon_font = QFont(self.font())
+        icon_font.setPixelSize(13)
+        p.setFont(icon_font)
+        metrics = QFontMetrics(icon_font)
+        expand = self._expand_t
+        icon_w = metrics.horizontalAdvance(self._icon)
+        centered_x = rect.center().x() - icon_w / 2.0
+        icon_x = centered_x + (11.0 - centered_x) * expand
         p.setPen(QPen(_mix(muted, accent, t)))
-        p.drawText(rect.adjusted(11, 0, -18, 0),
+        p.drawText(QRectF(icon_x, rect.top(), icon_w + 1.0, rect.height()),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                   self.text())
+                   self._icon)
 
-        # 右侧小三角：收起时朝右，展开时（动画）旋转朝下
-        center_x = rect.right() - 10.0
-        center_y = rect.center().y()
-        tri = QPainterPath()
-        tri.moveTo(-2.6, -4.6)
-        tri.lineTo(3.4, 0.0)
-        tri.lineTo(-2.6, 4.6)
-        tri.closeSubpath()
-        p.save()
-        p.translate(center_x, center_y)
-        p.rotate(90.0 * self._open_t)
-        p.fillPath(tri, _mix(muted, accent, max(t, 0.4 * hover)))
-        p.restore()
+        if expand > 0.05 and self._label:
+            font = self._chip_font()
+            if t > 0.35:
+                font.setBold(True)
+            p.setFont(font)
+            label_color = _mix(muted, accent, t)
+            label_color.setAlpha(int(255 * min(1.0, (expand - 0.05) / 0.5)))
+            p.setPen(QPen(label_color))
+            label_x = icon_x + icon_w + 5.0
+            label_w = rect.right() - 12.0 - label_x
+            if label_w > 4.0:
+                text_metrics = QFontMetrics(font)
+                p.drawText(
+                    QRectF(label_x, rect.top(), label_w, rect.height()),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    text_metrics.elidedText(self._label,
+                                            Qt.TextElideMode.ElideRight,
+                                            int(label_w)))
 
 
 class SectionTabs(QWidget):
-    """右侧编辑区顶部的小节切换条（两级折叠）。
+    """编辑区顶部的小节切换条（三级菜单）。
 
-    第一级：分组胶囊（一排，窄窗口也放得下）；
-    第二级：当前展开分组的若干小节按钮（只在需要时展开成第二行）。
-
-    这样常规状态只占一行高度，又保留「看得到全部小节名」的能力：
-    点分组 → 展开该组小节（并自动展开组内当前/第一个小节），再点收起。
+    分组（二级菜单）已经移到左侧导航的手风琴里，这里只渲染「当前分组」的小节：
+    未选中是纯图标胶囊，选中的那个展开成「图标 + 文字」。
     """
 
     section_selected = pyqtSignal(str)
+    active_changed = pyqtSignal(str)
 
     _CHIP_H = 26
     _GAP = 6
@@ -505,84 +522,64 @@ class SectionTabs(QWidget):
         super().__init__(parent)
         self.setObjectName("SectionTabs")
         self._chips: Dict[str, SectionChip] = {}
-        self._group_chips: Dict[str, GroupChip] = {}
         self._groups: Dict[str, List[Any]] = {}
         self._group_of_section: Dict[str, str] = {}
         self._sections_of_group: Dict[str, List[str]] = {}
+        self._group_order: List[str] = []
         self._open_group = ""
         self._active = ""
+        # 批量切换小节时暂停折叠态回写：一个小节可能对应多个面板，
+        # 逐个折叠第一块时另一块仍展开，_sync 会把选中态拉回旧小节。
+        self._batch_depth = 0
 
-        # 等宽小节按钮：按最长标签算一次，保证第二行按钮整齐一致
-        # 字号 10px + 水平留白 24px：8 个中英文小节也能压在默认窗口宽度内，
-        # 避免「Agent WeChat」这类较长标签被右边缘裁掉。
         chip_font = QFont(self.font())
         chip_font.setPixelSize(10)
         chip_metrics = QFontMetrics(chip_font)
-        texts = [str(text) for _group, items in spec for _key, text in items]
-        widest = max(chip_metrics.horizontalAdvance(t) for t in texts) if texts else 0
-        self._chip_w = max(84, widest + 24)
+        # 选中时标题会加粗，宽度必须按加粗字体预留，否则中文会被截成两三个字
+        bold_font = QFont(chip_font)
+        bold_font.setBold(True)
+        bold_metrics = QFontMetrics(bold_font)
+        icon_font = QFont(self.font())
+        icon_font.setPixelSize(13)
+        icon_metrics = QFontMetrics(icon_font)
 
-        group_font = QFont(self.font())
-        group_font.setPixelSize(10)
-        group_font.setBold(True)
-        group_metrics = QFontMetrics(group_font)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(self._PAD_X, self._PAD_Y, self._PAD_X, self._PAD_Y)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(self._PAD_X, self._PAD_Y,
+                                  self._PAD_X, self._PAD_Y)
         layout.setSpacing(self._GAP)
 
-        # ---- 第一级：分组胶囊 ----
-        group_row = QHBoxLayout()
-        group_row.setContentsMargins(0, 0, 0, 0)
-        group_row.setSpacing(8)
-        layout.addLayout(group_row)
-
-        # ---- 第二级：当前分组的小节按钮 ----
-        self._chip_row = QWidget(self)
-        self._chip_row.setMaximumHeight(0)
-        self._chip_row.setVisible(False)
-        chip_row_layout = QHBoxLayout(self._chip_row)
-        chip_row_layout.setContentsMargins(0, 0, 0, 0)
-        chip_row_layout.setSpacing(self._GAP)
-        layout.addWidget(self._chip_row)
-
-        self._chip_row_expanded = False
-        self._chip_anim = QVariantAnimation(self)
-        self._chip_anim.valueChanged.connect(self._on_chip_row_anim)
-        self._chip_anim.finished.connect(self._on_chip_row_anim_finished)
-
-        widest_chip_row = 0
-        group_total = 0
-        for index, (group_label, items) in enumerate(spec):
+        widest_row = 0
+        for index, (_group_label, items) in enumerate(spec):
             group_key = f"group{index}"
-            title = str(group_label or "分组")
-            group_w = max(84, group_metrics.horizontalAdvance(title) + 32)
-            group_chip = GroupChip(group_key, title, group_w, self)
-            group_chip.clicked.connect(
-                lambda _checked=False, k=group_key: self._on_group(k))
-            group_row.addWidget(group_chip)
-            self._group_chips[group_key] = group_chip
+            self._group_order.append(group_key)
             self._sections_of_group[group_key] = []
-            group_total += group_w
+            widest_expanded = SectionChip.COLLAPSED_WIDTH
             for key, text in items:
-                chip = SectionChip(key, str(text), self._chip_w, self._chip_row)
+                label = str(text)
+                icon = SECTION_ICONS.get(key, "•")
+                text_w = max(chip_metrics.horizontalAdvance(label),
+                             bold_metrics.horizontalAdvance(label))
+                # 图标左边距 11 + 图标宽 + 图标与文字间距 5 + 右侧留白 12 + 余量
+                expanded = max(
+                    58, icon_metrics.horizontalAdvance(icon) + text_w + 40)
+                widest_expanded = max(widest_expanded, expanded)
+                chip = SectionChip(key, icon, label, expanded, self)
                 chip.setVisible(False)
                 chip.clicked.connect(
                     lambda _checked=False, k=key: self._on_click(k))
-                chip_row_layout.addWidget(chip)
+                layout.addWidget(chip)
                 self._chips[key] = chip
                 self._group_of_section[key] = group_key
                 self._sections_of_group[group_key].append(key)
             count = len(items)
-            row_w = count * self._chip_w + max(0, count - 1) * self._GAP
-            widest_chip_row = max(widest_chip_row, row_w)
+            row_w = (count * SectionChip.COLLAPSED_WIDTH
+                     + max(0, count - 1) * self._GAP
+                     + max(0, widest_expanded - SectionChip.COLLAPSED_WIDTH))
+            widest_row = max(widest_row, row_w)
 
-        group_row.addStretch(1)
-
-        # 面板宽度固定为「最宽的一行」，切换分组时不会忽宽忽窄
-        row1_w = group_total + 8 * max(0, len(self._group_chips) - 1)
-        panel_w = max(widest_chip_row, row1_w) + self._PAD_X * 2
-        self.setFixedWidth(int(panel_w))
+        layout.addStretch(1)
+        self.setFixedWidth(int(widest_row + self._PAD_X * 2))
+        self.setFixedHeight(self._CHIP_H + self._PAD_Y * 2)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
     def sizeHint(self):
@@ -591,68 +588,33 @@ class SectionTabs(QWidget):
     def minimumSizeHint(self):
         return self.layout().sizeHint()
 
-    # ---- 分组展开 / 收起 ----
-    def _animate_chip_row(self, target_h: int, animated: bool) -> None:
-        anim = self._chip_anim
-        anim.stop()
-        if not animated:
-            self._chip_row.setMaximumHeight(int(target_h))
-            self._chip_row.setVisible(target_h > 0)
-            self.updateGeometry()
-            return
-        if target_h > 0:
-            self._chip_row.setVisible(True)
-        anim.setDuration(160 if target_h <= 0 else 200)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        anim.setStartValue(float(self._chip_row.maximumHeight()))
-        anim.setEndValue(float(target_h))
-        anim.start()
-
-    def _on_chip_row_anim(self, value) -> None:
-        self._chip_row.setMaximumHeight(int(round(float(value))))
-        self.updateGeometry()
-
-    def _on_chip_row_anim_finished(self) -> None:
-        if not self._chip_row_expanded:
-            self._chip_row.setVisible(False)
-
+    # ---- 分组（由左侧导航手风琴驱动）----
     def open_group(self, group_key: str, animated: bool = True) -> None:
-        if group_key not in self._group_chips:
+        """只显示指定分组的小节胶囊。"""
+        if group_key not in self._sections_of_group:
             return
         self._open_group = group_key
-        for key, chip in self._group_chips.items():
-            chip.set_open(key == group_key)
-            chip.setChecked(key == self._group_of_section.get(self._active))
         for key, chip in self._chips.items():
             chip.setVisible(self._group_of_section.get(key) == group_key)
-        self._chip_row_expanded = True
-        self._animate_chip_row(self._CHIP_H, animated)
 
-    def close_group(self, animated: bool = True) -> None:
-        self._open_group = ""
-        for chip in self._group_chips.values():
-            chip.set_open(False)
-        self._chip_row_expanded = False
-        self._animate_chip_row(0, animated)
+    def sections_of(self, group_key: str) -> List[str]:
+        return list(self._sections_of_group.get(group_key) or [])
 
-    def _on_group(self, group_key: str) -> None:
-        if self._open_group == group_key:
-            self.close_group()
-            return
-        self.open_group(group_key)
-        target = self._active if self._group_of_section.get(self._active) == group_key else ""
-        if not target:
-            sections = self._sections_of_group.get(group_key) or []
-            target = sections[0] if sections else ""
-        if not target:
-            return
-        self.set_active(target)
-        items = self._groups.get(target) or []
-        # 组内目标小节的面板还折叠着 → 通知页面展开（否则只展开小节行，不切内容）
-        if items and not any(not g.is_collapsed() for g in items):
-            self.section_selected.emit(target)
+    def group_of(self, section_key: str) -> str:
+        return self._group_of_section.get(section_key, "")
+
+    def active_group(self) -> str:
+        return self._group_of_section.get(self._active, "")
 
     # ---- 状态同步 ----
+    def begin_batch(self) -> None:
+        """开始批量切换面板：期间折叠态变化不回写选中态。"""
+        self._batch_depth += 1
+
+    def end_batch(self) -> None:
+        """结束批量切换面板，恢复折叠态回写。"""
+        self._batch_depth = max(0, self._batch_depth - 1)
+
     def bind_group(self, section_key: str, groups: Sequence[Any]) -> None:
         """把页面内折叠面板的展开/收起状态同步到芯片选中态。"""
         items = [g for g in groups if g is not None]
@@ -662,33 +624,33 @@ class SectionTabs(QWidget):
                 lambda _collapsed, k=section_key: self._sync(k))
 
     def _sync(self, section_key: str) -> None:
+        if self._batch_depth > 0:
+            return
         chip = self._chips.get(section_key)
         items = self._groups.get(section_key) or []
         if chip is None or not items:
             return
         expanded = any(not g.is_collapsed() for g in items)
-        if chip.isChecked() != expanded:
-            chip.setChecked(expanded)
         if not expanded:
             if self._active == section_key:
                 self._active = ""
+                chip.setChecked(False)
             return
-        self._active = section_key
-        group_key = self._group_of_section.get(section_key, "")
-        for key, group_chip in self._group_chips.items():
-            group_chip.setChecked(key == group_key)
-        if group_key and self._open_group != group_key:
-            self.open_group(group_key, animated=True)
+        if self._active != section_key:
+            self.set_active(section_key)
+        elif chip.isChecked() != expanded:
+            chip.setChecked(expanded)
 
     def set_active(self, section_key: str) -> None:
-        self._active = section_key
+        if section_key not in self._chips:
+            return
         group_key = self._group_of_section.get(section_key, "")
+        if group_key and self._open_group != group_key:
+            self.open_group(group_key)
+        self._active = section_key
         for key, chip in self._chips.items():
             chip.setChecked(key == section_key)
-        for key, group_chip in self._group_chips.items():
-            group_chip.setChecked(key == group_key)
-        if group_key and self._open_group != group_key:
-            self.open_group(group_key, animated=False)
+        self.active_changed.emit(section_key)
 
     def active(self) -> str:
         return self._active
@@ -700,11 +662,14 @@ class SectionTabs(QWidget):
             self._active = ""
             for chip in self._chips.values():
                 chip.setChecked(False)
-            for group_chip in self._group_chips.values():
-                group_chip.setChecked(False)
-            for g in items:
-                if not g.is_collapsed():
-                    g.set_collapsed(True, animate=True)
+            # 多面板小节逐块折叠时暂停回写，避免第一块收起后又被判为"仍展开"
+            self.begin_batch()
+            try:
+                for g in items:
+                    if not g.is_collapsed():
+                        g.set_collapsed(True, animate=True)
+            finally:
+                self.end_batch()
             return
         self.set_active(key)
         self.section_selected.emit(key)
@@ -712,13 +677,10 @@ class SectionTabs(QWidget):
     # ---- 主题 / 绘制 ----
     def refresh_theme(self) -> None:
         self.update()
-        for chip in self._group_chips.values():
-            chip.update()
         for chip in self._chips.values():
             chip.update()
 
     def paintEvent(self, event):
-        # 整条只画一块玻璃底：分组胶囊与小节按钮同属一个切换条
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
@@ -730,10 +692,30 @@ class SectionTabs(QWidget):
             self.refresh_theme()
 
 
+class _NavDivider(QWidget):
+    """导航分组分隔线（图标轨与宽栏下都保持细而克制）。"""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedHeight(9)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def paintEvent(self, event):
+        c = _colors()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(ui_theme.qcolor(c["glass_border"]))
+        pen.setWidthF(1.0)
+        painter.setPen(pen)
+        y = self.height() / 2.0
+        painter.drawLine(QPointF(10.0, y), QPointF(self.width() - 10.0, y))
+
+
 class NavButton(QWidget):
     """自绘导航主按钮：hover 渐变、按下缩放回弹、选中填色带动画。"""
 
     clicked = pyqtSignal()
+    arrow_clicked = pyqtSignal()
 
     def __init__(self, key: str, icon: str, title: str,
                  parent: Optional[QWidget] = None):
@@ -746,13 +728,19 @@ class NavButton(QWidget):
         self._hover = 0.0
         self._press = 0.0
         self._compact = False
-        self.setFixedHeight(42)
+        self._arrow_visible = False
+        self._arrow_open = False
+        self._arrow_t = 0.0
+        self._arrow_press = False
+        self.setFixedHeight(36)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        # 纯图标轨状态下靠悬停提示补全含义
+        self.setToolTip(str(title))
 
         self._active_anim = QVariantAnimation(self)
-        self._active_anim.setDuration(240)
-        self._active_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._active_anim.setDuration(320)
+        self._active_anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self._active_anim.valueChanged.connect(self._on_active)
 
         self._hover_anim = QVariantAnimation(self)
@@ -764,6 +752,11 @@ class NavButton(QWidget):
         self._press_anim.setDuration(150)
         self._press_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._press_anim.valueChanged.connect(self._on_press)
+
+        self._arrow_anim = QVariantAnimation(self)
+        self._arrow_anim.setDuration(240)
+        self._arrow_anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._arrow_anim.valueChanged.connect(self._on_arrow_t)
 
     # ---- 动画 ----
     def _animate(self, anim: QVariantAnimation, current: float, target: float,
@@ -787,6 +780,14 @@ class NavButton(QWidget):
         self._press = float(value)
         self.update()
 
+    def _on_arrow_t(self, value) -> None:
+        self._arrow_t = float(value)
+        self.update()
+
+    def _arrow_rect(self) -> QRectF:
+        """右侧小箭头的可点击区域（只在宽栏展开态生效）。"""
+        return QRectF(self.width() - 30.0, 0.0, 30.0, float(self.height()))
+
     # ---- 事件 ----
     def enterEvent(self, event):
         self._animate(self._hover_anim, self._hover, 1.0, 170,
@@ -800,6 +801,9 @@ class NavButton(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            self._arrow_press = (
+                self._arrow_visible and not self._compact
+                and self._arrow_rect().contains(event.position()))
             self._animate(self._press_anim, self._press, 1.0, 90,
                           QEasingCurve.Type.OutCubic)
         super().mousePressEvent(event)
@@ -808,7 +812,13 @@ class NavButton(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             self._animate(self._press_anim, self._press, 0.0, 220,
                           QEasingCurve.Type.OutBack)
-            if self.rect().contains(event.position().toPoint()):
+            in_arrow = (self._arrow_visible and not self._compact
+                        and self._arrow_rect().contains(event.position()))
+            was_arrow = self._arrow_press
+            self._arrow_press = False
+            if was_arrow and in_arrow:
+                self.arrow_clicked.emit()
+            elif self.rect().contains(event.position().toPoint()):
                 self.clicked.emit()
         super().mouseReleaseEvent(event)
 
@@ -819,8 +829,8 @@ class NavButton(QWidget):
             return
         self._active = active
         self._animate(self._active_anim, self._active_t,
-                      1.0 if active else 0.0, 240,
-                      QEasingCurve.Type.OutCubic)
+                      1.0 if active else 0.0, 320,
+                      QEasingCurve.Type.InOutCubic)
 
     def is_active(self) -> bool:
         return self._active
@@ -828,6 +838,24 @@ class NavButton(QWidget):
     def set_compact(self, compact: bool) -> None:
         self._compact = bool(compact)
         self.update()
+
+    def set_arrow_visible(self, visible: bool) -> None:
+        visible = bool(visible)
+        if self._arrow_visible == visible:
+            return
+        self._arrow_visible = visible
+        self.update()
+
+    def set_arrow_open(self, opened: bool) -> None:
+        target = 1.0 if opened else 0.0
+        if abs(self._arrow_t - target) < 0.01:
+            self._arrow_t = target
+            self.update()
+            return
+        self._arrow_anim.stop()
+        self._arrow_anim.setStartValue(self._arrow_t)
+        self._arrow_anim.setEndValue(target)
+        self._arrow_anim.start()
 
     def refresh_theme(self) -> None:
         self.update()
@@ -849,66 +877,387 @@ class NavButton(QWidget):
             p.scale(scale, scale)
             p.translate(-center)
 
-        path = QPainterPath()
-        path.addRoundedRect(rect, 11.0, 11.0)
+        path = squircle_path(rect, 11.0)
 
         t = self._active_t
-        bg = _mix(ui_theme.qcolor(c["glass"]),
-                  ui_theme.qcolor(c["accent_soft"]), t)
-        if self._hover > 0.0:
-            bg = _mix(bg, ui_theme.qcolor(c["glass_strong"]), 0.5 * self._hover)
-        p.fillPath(path, bg)
+        # 选中背景由导航面板里的滑动高亮块负责，按钮本身只在悬停时铺一层浅色；
+        # 选中项通过强调色文字/图标表达，不再整块填色。
+        if t <= 0.5 and self._hover > 0.01:
+            bg = ui_theme.qcolor(c["hover"])
+            bg.setAlpha(int(round(255 * 0.9 * self._hover)))
+            p.fillPath(path, bg)
+            pen = QPen(ui_theme.qcolor(c["glass_border"]))
+            pen.setWidthF(1.0)
+            p.setPen(pen)
+            p.drawPath(path)
 
-        pen = QPen(_mix(ui_theme.qcolor(c["glass_border"]),
-                        ui_theme.qcolor(c["accent"]), 0.55 * t))
-        pen.setWidthF(1.0)
-        p.setPen(pen)
-        p.drawPath(path)
-
-        # 选中态左侧光条（高度随动画一起长出来）
-        if t > 0.01:
-            shade = QColor(ui_theme.qcolor(c["accent"]))
-            shade.setAlpha(int(255 * t))
-            bar = QRectF(rect.left() + 3.0, rect.top() + 9.0, 3.0,
-                         (rect.height() - 18.0) * t)
-            bar_path = QPainterPath()
-            bar_path.addRoundedRect(bar, 1.5, 1.5)
-            p.fillPath(bar_path, shade)
-
-        # 未选中用正文色（灰字在浅色玻璃上几乎看不清），选中渐变为强调色
+        # 选中/悬停都用强调色，未选中为正文色
         text_color = _mix(ui_theme.qcolor(c["text"]),
-                          ui_theme.qcolor(c["accent"]), t)
+                          ui_theme.qcolor(c["accent"]),
+                          max(t, 0.5 * self._hover))
         p.setPen(text_color)
 
-        font = QFont(self.font())
-        font.setPointSizeF(max(9.0, font.pointSizeF()))
+        text_font = QFont(self.font())
+        text_font.setPointSizeF(max(9.0, text_font.pointSizeF()))
         if t > 0.35:
-            font.setBold(True)
-        p.setFont(font)
+            text_font.setBold(True)
+        # 图标统一 15px：与右下快捷操作保持同一视觉大小
+        icon_font = QFont(self.font())
+        icon_font.setPixelSize(15)
 
         if self._compact:
+            p.setFont(icon_font)
             p.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._icon)
             return
 
+        p.setFont(icon_font)
         icon_rect = QRectF(rect.left() + 14.0, rect.top(), 24.0, rect.height())
         p.drawText(icon_rect, Qt.AlignmentFlag.AlignVCenter
                    | Qt.AlignmentFlag.AlignLeft, self._icon)
+        # 展开态就是正常侧边栏：所有项都显示文字。
+        # 选中项蓝底白字，未选中项用正文色直接落在玻璃底上，不再反色。
+        p.setFont(text_font)
+        right_pad = 64.0 if (self._arrow_visible and not self._compact) else 54.0
         text_rect = QRectF(rect.left() + 44.0, rect.top(),
-                           max(10.0, rect.width() - 54.0), rect.height())
-        metrics = QFontMetrics(font)
+                           max(10.0, rect.width() - right_pad), rect.height())
+        metrics = QFontMetrics(text_font)
         elided = metrics.elidedText(self._title, Qt.TextElideMode.ElideRight,
                                     int(text_rect.width()))
         p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter
                    | Qt.AlignmentFlag.AlignLeft, elided)
 
+        # 右侧小箭头：收起 ▸ / 展开 ▾，随手风琴状态旋转
+        if self._arrow_visible and not self._compact:
+            arrow = _mix(ui_theme.qcolor(c["muted"]),
+                         ui_theme.qcolor(c["accent"]),
+                         max(t, 0.5 * self._hover))
+            arrow.setAlpha(int(round(255 * min(1.0, 0.35 + 0.65 * t
+                                               + 0.3 * self._hover))))
+            p.save()
+            p.translate(rect.right() - 13.0, rect.center().y())
+            p.rotate(90.0 * self._arrow_t)
+            tri = QPainterPath()
+            tri.moveTo(-2.4, -4.2)
+            tri.lineTo(3.2, 0.0)
+            tri.lineTo(-2.4, 4.2)
+            tri.closeSubpath()
+            p.fillPath(tri, arrow)
+            p.restore()
+
+
+class QuickActionButton(QWidget):
+    """圆形快捷操作按钮（自绘图标）。
+
+    之前用 QPushButton + QSS 显示 emoji，悬停重新 polish 时字体会偶尔丢失
+    emoji 回退，表现为图标时有时无。这里改成 QPainter 自绘，字体链稳定。
+    """
+
+    clicked = pyqtSignal()
+
+    def __init__(self, icon: str, label: str, tooltip: str,
+                 primary: bool = False,
+                 parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._icon = str(icon)
+        self._label = str(label)
+        self._primary = bool(primary)
+        self._hover = 0.0
+        self._pressed = False
+        self._compact = True
+        self.setFixedSize(28, 28)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(tooltip)
+        self.setAccessibleName(tooltip)
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setDuration(140)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_anim.valueChanged.connect(self._set_hover)
+
+    def set_compact(self, compact: bool) -> None:
+        """图标轨：圆形纯图标；展开栏：与导航一致的「图标 + 文字」胶囊。"""
+        compact = bool(compact)
+        if compact == self._compact:
+            return
+        self._compact = compact
+        if compact:
+            self.setFixedSize(28, 28)
+        else:
+            self.setFixedSize(148, 30)
+        self.update()
+
+    def _set_hover(self, value) -> None:
+        self._hover = float(value)
+        self.update()
+
+    def _animate_hover(self, target: float) -> None:
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover)
+        self._hover_anim.setEndValue(float(target))
+        self._hover_anim.start()
+
+    def enterEvent(self, event):
+        self._animate_hover(1.0)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._animate_hover(0.0)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            was_pressed = self._pressed
+            self._pressed = False
+            self.update()
+            if was_pressed and self.rect().contains(event.position().toPoint()):
+                self.clicked.emit()
+
+    def paintEvent(self, event):
+        c = _colors()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        accent = ui_theme.qcolor(c["accent"])
+        radius = rect.height() / 2.0 if self._compact else 10.0
+        path = squircle_path(rect, radius)
+        if self._primary:
+            # 主操作也走线性风格：浅色底 + 强调色描边/图标
+            bg = _mix(ui_theme.qcolor(c["glass"]),
+                      ui_theme.qcolor(c["accent_soft"]), 0.85)
+            border = _mix(ui_theme.qcolor(c["glass_border"]), accent, 0.55)
+            text = QColor(accent)
+        else:
+            bg = _mix(ui_theme.qcolor(c["glass"]),
+                      ui_theme.qcolor(c["glass_strong"]), 0.85 * self._hover)
+            border = ui_theme.qcolor(c["glass_border"])
+            if self._hover > 0.01:
+                border = _mix(border, accent, 0.6 * self._hover)
+            text = ui_theme.qcolor(c["text"])
+        if self._pressed:
+            bg = _mix(bg, QColor(0, 0, 0, 70), 0.16)
+        p.fillPath(path, bg)
+        pen = QPen(border)
+        pen.setWidthF(1.0)
+        p.setPen(pen)
+        p.drawPath(path)
+
+        icon_font = QFont(self.font())
+        icon_font.setPixelSize(15)
+        p.setFont(icon_font)
+        p.setPen(QPen(text))
+        if self._compact:
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._icon)
+            return
+        icon_rect = QRectF(rect.left() + 10.0, rect.top(), 22.0, rect.height())
+        p.drawText(icon_rect, Qt.AlignmentFlag.AlignVCenter
+                   | Qt.AlignmentFlag.AlignLeft, self._icon)
+        label_font = QFont(self.font())
+        label_font.setPixelSize(12)
+        p.setFont(label_font)
+        label_rect = QRectF(rect.left() + 36.0, rect.top(),
+                            rect.width() - 44.0, rect.height())
+        p.drawText(label_rect, Qt.AlignmentFlag.AlignVCenter
+                   | Qt.AlignmentFlag.AlignLeft, self._label)
+
+
+class _NavPill(QWidget):
+    """导航选中背景块：在导航项之间纵向滑动（切换页面时滑过去，不直接消失）。"""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setVisible(False)
+
+    def paintEvent(self, event):
+        c = _colors()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = squircle_path(rect, 11.0)
+        p.fillPath(path, ui_theme.qcolor(c["nav_active"]))
+        pen = QPen(_mix(ui_theme.qcolor(c["glass_border"]),
+                        ui_theme.qcolor(c["accent"]), 0.30))
+        pen.setWidthF(1.0)
+        p.setPen(pen)
+        p.drawPath(path)
+
+        bar = QRectF(rect.left() + 4.0, rect.top() + 8.0, 3.0,
+                     max(1.0, rect.height() - 16.0))
+        bar_path = QPainterPath()
+        bar_path.addRoundedRect(bar, 1.5, 1.5)
+        p.fillPath(bar_path, ui_theme.qcolor(c["accent"]))
+
+
+class NavSubButton(QWidget):
+    """二级菜单项（分组）：缩进小行，选中为浅色底 + 左侧细线。"""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, key: str, icon: str, title: str,
+                 parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.key = key
+        self._icon = str(icon or "•")
+        self._title = str(title)
+        self._active = False
+        self._hover = 0.0
+        self.setFixedHeight(28)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setToolTip(self._title)
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setDuration(130)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_anim.valueChanged.connect(self._set_hover)
+
+    def sizeHint(self):
+        return QSize(120, 28)
+
+    def _set_hover(self, value) -> None:
+        self._hover = float(value)
+        self.update()
+
+    def _animate_hover(self, target: float) -> None:
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover)
+        self._hover_anim.setEndValue(float(target))
+        self._hover_anim.start()
+
+    def set_active(self, active: bool) -> None:
+        active = bool(active)
+        if self._active == active:
+            return
+        self._active = active
+        self.update()
+
+    def enterEvent(self, event):
+        self._animate_hover(1.0)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._animate_hover(0.0)
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if (event.button() == Qt.MouseButton.LeftButton
+                and self.rect().contains(event.position().toPoint())):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        c = _colors()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+
+        if self._active:
+            path = squircle_path(rect, 8.0)
+            p.fillPath(path, ui_theme.qcolor(c["accent_soft"]))
+            bar = QRectF(rect.left() + 3.0, rect.top() + 7.0, 2.0,
+                         max(1.0, rect.height() - 14.0))
+            bar_path = QPainterPath()
+            bar_path.addRoundedRect(bar, 1.0, 1.0)
+            p.fillPath(bar_path, ui_theme.qcolor(c["accent"]))
+        elif self._hover > 0.01:
+            bg = ui_theme.qcolor(c["hover"])
+            bg.setAlpha(int(round(255 * 0.9 * self._hover)))
+            p.fillPath(squircle_path(rect, 8.0), bg)
+
+        muted = ui_theme.qcolor(c["muted"])
+        accent = ui_theme.qcolor(c["accent"])
+        text_color = accent if self._active else _mix(
+            muted, ui_theme.qcolor(c["text"]), 0.35 * self._hover)
+
+        icon_font = QFont(self.font())
+        icon_font.setPixelSize(12)
+        p.setFont(icon_font)
+        p.setPen(QPen(text_color))
+        p.drawText(QRectF(rect.left() + 14.0, rect.top(), 18.0, rect.height()),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                   self._icon)
+
+        label_font = QFont(self.font())
+        label_font.setPixelSize(11)
+        if self._active:
+            label_font.setBold(True)
+        p.setFont(label_font)
+        p.setPen(QPen(text_color))
+        label_rect = QRectF(rect.left() + 34.0, rect.top(),
+                            max(10.0, rect.width() - 42.0), rect.height())
+        metrics = QFontMetrics(label_font)
+        p.drawText(label_rect, Qt.AlignmentFlag.AlignVCenter
+                   | Qt.AlignmentFlag.AlignLeft,
+                   metrics.elidedText(self._title, Qt.TextElideMode.ElideRight,
+                                      int(label_rect.width())))
+
+
+class _AccordionHost(QWidget):
+    """手风琴容器：外层按内容高度裁切，内层始终按真实高度排布。
+
+    若直接把带布局的容器压到 0 高度，布局会把每个子项压扁、互相重叠；
+    这里内层内容保持原始行高，由外层裁切，展开/收起时行不会错位。
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._body = QWidget(self)
+        self._layout = QVBoxLayout(self._body)
+        self._layout.setContentsMargins(10, 2, 6, 4)
+        self._layout.setSpacing(2)
+        self.setMaximumHeight(0)
+        self.setVisible(False)
+
+    def body_layout(self) -> QVBoxLayout:
+        return self._layout
+
+    def content_height(self) -> int:
+        margins = self._layout.contentsMargins()
+        total = margins.top() + margins.bottom()
+        count = 0
+        for index in range(self._layout.count()):
+            item = self._layout.itemAt(index)
+            widget = item.widget() if item is not None else None
+            if widget is None or widget.isHidden():
+                continue
+            total += max(widget.height(), widget.sizeHint().height())
+            count += 1
+        if count > 1:
+            total += self._layout.spacing() * (count - 1)
+        return total
+
+    def sync_body(self) -> None:
+        self._body.setGeometry(0, 0, self.width(),
+                               max(0, self.content_height()))
+
+    def sizeHint(self):
+        return QSize(self.width(), self.maximumHeight())
+
+    def minimumSizeHint(self):
+        return QSize(0, 0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.sync_body()
+
 
 class SideNavPanel(QFrame):
-    """左侧竖排导航：只放主标签（无子菜单），选中项填色 + 过渡动画。"""
+    """左侧竖排导航：主标签 + 当前页的分组手风琴（二级菜单）。
+
+    选中背景是一块在导航项之间纵向滑动的高亮块；切换页面时滑动过去，
+    而不是直接消失。三级小节仍在右侧内容区顶部。
+    """
 
     page_selected = pyqtSignal(str)
+    group_selected = pyqtSignal(str, str)
+    quick_action = pyqtSignal(str)
+    layout_needed = pyqtSignal()
 
-    WIDE = 200
-    RAIL = 72
+    WIDE = 178
+    RAIL = 64
 
     def __init__(self, spec: Sequence[Dict], parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -919,6 +1268,15 @@ class SideNavPanel(QFrame):
 
         self._spec = list(spec)
         self._nav_buttons: Dict[str, NavButton] = {}
+        self._group_hosts: Dict[str, QWidget] = {}
+        self._group_layouts: Dict[str, QVBoxLayout] = {}
+        self._sub_buttons: Dict[Tuple[str, str], NavSubButton] = {}
+        self._group_active: Dict[str, str] = {}
+        # 每一页的二级菜单独立记忆展开状态；默认只展开第一页，方便发现
+        self._groups_open: Dict[str, bool] = {
+            str(page.get("key", "")): (index == 0)
+            for index, page in enumerate(self._spec)
+        }
         self._current_page = ""
         self._rail = False
 
@@ -954,15 +1312,34 @@ class SideNavPanel(QFrame):
 
         # ---- 导航项（滚动区域，窗口很矮时也不会溢出）----
         host = QWidget(self)
+        self._nav_host = host
         host_layout = QVBoxLayout(host)
         host_layout.setContentsMargins(0, 0, 0, 0)
-        host_layout.setSpacing(6)
+        host_layout.setSpacing(5)
+
+        # 选中背景块：先创建并压到最底层，之后在导航项之间滑动
+        self._pill = _NavPill(host)
+        self._pill.lower()
+        self._pill_anim = QPropertyAnimation(self._pill, b"geometry", self)
+        self._pill_anim.setDuration(340)
+        self._pill_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
         for page in self._spec:
             key = str(page.get("key", ""))
+            if page.get("group_start"):
+                host_layout.addWidget(_NavDivider(host))
             btn = NavButton(key, page.get("icon", "•"), page.get("title", key), host)
             btn.clicked.connect(lambda k=key: self._on_nav_click(k))
+            btn.arrow_clicked.connect(lambda k=key: self._on_arrow_click(k))
             host_layout.addWidget(btn)
             self._nav_buttons[key] = btn
+
+            # 二级菜单：该页的分组，手风琴展开在主导航项下方
+            group_host = _AccordionHost(host)
+            group_layout = group_host.body_layout()
+            host_layout.addWidget(group_host)
+            self._group_hosts[key] = group_host
+            self._group_layouts[key] = group_layout
         host_layout.addStretch(1)
 
         self._scroll = QScrollArea(self)
@@ -974,14 +1351,147 @@ class SideNavPanel(QFrame):
         self._scroll.viewport().setAutoFillBackground(False)
         self._scroll.setWidget(host)
         layout.addWidget(self._scroll, 1)
+        # 导航永不出滚动条（否则图标会整体左移、上下不对齐）：
+        # 内容需要多高就把导航最小高度撑到多高，由窗口最小高度兜底。
+        self._scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        # ---- 底部：快捷操作（不跳转页面，点一下直接执行）----
+        self._quick_host = QWidget(self)
+        quick_layout = QVBoxLayout(self._quick_host)
+        quick_layout.setContentsMargins(0, 0, 0, 0)
+        quick_layout.setSpacing(3)
+        self._quick_buttons: List[QuickActionButton] = []
+        for key, icon, label, tip, primary in (
+            ("standby", "🌙", "待机", "进入待机画面", True),
+            ("theme", "🌓", "主题", "切换日间 / 夜间主题", False),
+            ("web", "🌐", "网页", "打开局域网网页控制", False),
+        ):
+            qb = QuickActionButton(icon, label, tip, primary,
+                                   self._quick_host)
+            qb.clicked.connect(
+                lambda k=key: self.quick_action.emit(k))
+            quick_layout.addWidget(qb, 0, Qt.AlignmentFlag.AlignHCenter)
+            self._quick_buttons.append(qb)
+        layout.addWidget(self._quick_host, 0, Qt.AlignmentFlag.AlignHCenter)
 
         # ---- 底部：抽屉收起/展开 ----
-        self.rail_btn = QPushButton("⏴ 收起导航", self)
+        self.rail_btn = QPushButton("⏴", self)
         self.rail_btn.setObjectName("NavRailBtn")
         self.rail_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.rail_btn.setFixedHeight(28)
+        self.rail_btn.setFixedHeight(26)
+        self.rail_btn.setToolTip("收起为图标导航")
         self.rail_btn.clicked.connect(lambda: self.set_rail(not self._rail))
         layout.addWidget(self.rail_btn)
+
+        # 默认宽栏（左侧要展示二级菜单文字）；图标轨仅作为用户主动收起的状态
+        for btn in self._nav_buttons.values():
+            btn.set_compact(False)
+        for qb in self._quick_buttons:
+            qb.set_compact(False)
+        self._brand.setVisible(True)
+        self._brand_text.setVisible(True)
+        self.setMinimumWidth(self.WIDE)
+        self.setMaximumWidth(self.WIDE)
+        # 面板最小高度：主图标 + 快捷操作 + 抽屉按钮都要完整可见
+        self.setMinimumHeight(318)
+        self._refresh_nav_height()
+
+    # ---- 二级菜单（分组手风琴）----
+    def set_groups(self, page_key: str,
+                   groups: Sequence[Tuple[str, str, str]]) -> None:
+        """登记某一页的二级菜单（group_key, 图标, 标题）。"""
+        layout = self._group_layouts.get(page_key)
+        host = self._group_hosts.get(page_key)
+        if layout is None or host is None:
+            return
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        for group_key, icon, title in groups:
+            sub = NavSubButton(group_key, icon, title, host)
+            sub.clicked.connect(
+                lambda gk=group_key, pk=page_key: self._on_sub_click(pk, gk))
+            layout.addWidget(sub)
+            self._sub_buttons[(page_key, group_key)] = sub
+        host.sync_body()
+        btn = self._nav_buttons.get(page_key)
+        if btn is not None:
+            btn.set_arrow_visible(bool(groups))
+        if page_key == self._current_page:
+            self._refresh_group_visibility()
+        self._refresh_nav_height()
+
+    def set_active_group(self, page_key: str, group_key: str) -> None:
+        """同步二级菜单高亮（由内容区小节选中态驱动）。"""
+        self._group_active[page_key] = group_key
+        for (pk, gk), sub in self._sub_buttons.items():
+            if pk == page_key:
+                sub.set_active(bool(group_key) and gk == group_key)
+
+    def _on_sub_click(self, page_key: str, group_key: str) -> None:
+        if page_key != self._current_page:
+            self._set_page(page_key, animate=True)
+            self.page_selected.emit(page_key)
+        self.set_active_group(page_key, group_key)
+        self.group_selected.emit(page_key, group_key)
+
+    def _set_group_visible(self, page_key: str, visible: bool) -> None:
+        host = self._group_hosts.get(page_key)
+        if host is None:
+            return
+        target = host.content_height() if visible else 0
+        if target <= 0:
+            visible, target = False, 0
+        host.setMaximumHeight(target)
+        host.setVisible(visible)
+        self._refresh_nav_height()
+
+    def _refresh_group_visibility(self) -> None:
+        """按「当前页 + 该页是否展开 + 非图标轨」刷新二级菜单与箭头状态。"""
+        opened = bool(self._groups_open.get(self._current_page, False))
+        show = opened and not self._rail
+        for key, host in self._group_hosts.items():
+            self._set_group_visible(key, show and key == self._current_page)
+        for key, btn in self._nav_buttons.items():
+            btn.set_arrow_open(key == self._current_page and show)
+        nav_layout = self._nav_host.layout()
+        if nav_layout is not None:
+            nav_layout.activate()
+        self._refresh_nav_height()
+
+    def _refresh_nav_height(self) -> None:
+        """按当前展开内容更新导航最小高度，避免出现滚动条或裁切。"""
+        host = getattr(self, "_nav_host", None)
+        scroll = getattr(self, "_scroll", None)
+        if host is None or scroll is None:
+            return
+        layout = host.layout()
+        need = 0
+        count = 0
+        if layout is not None:
+            for index in range(layout.count()):
+                item = layout.itemAt(index)
+                widget = item.widget() if item is not None else None
+                if widget is None or widget.isHidden():
+                    continue
+                if isinstance(widget, _AccordionHost):
+                    need += widget.maximumHeight()
+                else:
+                    need += max(widget.height(), widget.sizeHint().height())
+                count += 1
+            if count > 1:
+                need += layout.spacing() * (count - 1)
+        if scroll.minimumHeight() != need:
+            scroll.setMinimumHeight(need)
+            # 导航内容变高后按可用高度重新决定品牌块是否显示，避免内部重叠
+            self._fit_nav()
+            # 通知主窗口按新的最小高度重新适配（否则展开二级菜单时窗口不够高）
+            self.layout_needed.emit()
 
     # ---- 自适应：矮窗口下压缩导航项，保证四个主模块一眼看全 ----
     def showEvent(self, event):
@@ -991,49 +1501,19 @@ class SideNavPanel(QFrame):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._fit_nav()
+        QTimer.singleShot(0, lambda: self._sync_pill(False))
 
     def _fit_nav(self) -> None:
-        """按可用高度压缩导航项与品牌区。
+        """品牌区显示规则保持统一：宽栏始终完整显示软件名，不随二级菜单开合变化。
 
-        正常编辑模式下导航必须完整显示四个主模块（不能出现滚动条等用户拖），
-        因此窗口变矮时依次：收副标题 → 收品牌块 → 收紧按钮高度与间距。
+        图标轨（文字已隐藏）下没有空间放品牌，才整体收起。
         """
-        count = len(self._nav_buttons)
-        host = self._scroll.widget() if getattr(self, "_scroll", None) else None
-        host_layout = host.layout() if host is not None else None
-        if count <= 0 or host_layout is None:
+        if not self._nav_buttons:
             return
-        lay = self.layout()
-        margins = lay.contentsMargins()
-        spacing = lay.spacing()
-        rail_h = self.rail_btn.height() or 30
-        avail = max(0, self.height() - margins.top() - margins.bottom()
-                    - rail_h - spacing * 2)
-        # 预算：四个按钮最少 20px + 2px 间隔；品牌区按剩余空间分级显示
-        need_buttons = count * 20 + (count - 1) * 2
-        show_sub = (not self._rail) and avail >= need_buttons + 33 + spacing + 10
-        show_brand = avail >= need_buttons + (33 if self._rail else 23) + spacing + 8
-        if self._rail:
-            self._brand.setVisible(show_brand)
-            self._brand_text.setVisible(False)
-        else:
-            self._brand.setVisible(show_brand)
-            self._brand_text.setVisible(show_brand)
-            self.brand_sub.setVisible(show_sub)
-        brand_h = (self._brand.sizeHint().height() if show_brand else 0)
-        area = max(0, avail - (brand_h + spacing if show_brand else 0))
-
-        gap = 6 if area >= count * 40 else (4 if area >= count * 30 else 2)
-        btn_h = int((area - gap * (count - 1)) / count)
-        btn_h = max(20, min(42, btn_h))
-        if host_layout.spacing() != gap:
-            host_layout.setSpacing(gap)
-        for btn in self._nav_buttons.values():
-            if btn.height() != btn_h:
-                btn.setFixedHeight(btn_h)
-        need_h = count * btn_h + gap * (count - 1)
-        if host.minimumHeight() != need_h:
-            host.setMinimumHeight(need_h)
+        wide = not self._rail
+        self._brand.setVisible(wide)
+        self._brand_text.setVisible(wide)
+        self.brand_sub.setVisible(wide)
 
     # ---- 绘制 ----
     def paintEvent(self, event):
@@ -1051,6 +1531,13 @@ class SideNavPanel(QFrame):
     def refresh_theme(self) -> None:
         for btn in self._nav_buttons.values():
             btn.refresh_theme()
+        for btn in getattr(self, "_quick_buttons", []):
+            btn.update()
+        for btn in getattr(self, "_sub_buttons", {}).values():
+            btn.update()
+        pill = getattr(self, "_pill", None)
+        if pill is not None:
+            pill.update()
         self.update()
 
     # ---- 抽屉 ----
@@ -1058,43 +1545,137 @@ class SideNavPanel(QFrame):
         rail = bool(rail)
         if rail == self._rail:
             return
+        menu = getattr(self, "_rail_menu", None)
+        if menu is not None:
+            menu.hide()
         self._rail = rail
         for btn in self._nav_buttons.values():
             btn.set_compact(rail)
+        for qb in getattr(self, "_quick_buttons", []):
+            qb.set_compact(rail)
+        if getattr(self, "_quick_host", None) is not None:
+            self._quick_host.updateGeometry()
+        self._brand.setVisible(not rail)
         self._brand_text.setVisible(not rail)
-        self.rail_btn.setText("⏵" if rail else "⏴ 收起导航")
+        self.rail_btn.setText("⏵" if rail else "⏴")
         self.rail_btn.setToolTip("展开导航" if rail else "收起为图标导航")
+        self._refresh_group_visibility()
         self._width_anim.stop()
         self._width_anim.setStartValue(self.width())
         self._width_anim.setEndValue(self.RAIL if rail else self.WIDE)
         self._width_anim.start()
         self._fit_nav()
+        self._refresh_nav_height()
+        self._sync_pill(False)
 
     def _on_width_value(self, value) -> None:
         width = int(value)
         self.setMinimumWidth(width)
         self.setMaximumWidth(width)
+        self._sync_pill(False)
 
     def is_rail(self) -> bool:
         return self._rail
 
-    # ---- 导航交互 ----
-    def _set_current(self, key: str) -> None:
+    # ---- 滑动高亮 ----
+    def _sync_pill(self, animated: bool) -> None:
+        """把选中背景块移动到当前导航项（切换页面时滑过去）。"""
+        pill = getattr(self, "_pill", None)
+        if pill is None:
+            return
+        btn = self._nav_buttons.get(self._current_page)
+        if btn is None:
+            pill.hide()
+            return
+        target = btn.geometry().adjusted(2, 2, -2, -2)
+        pill.show()
+        pill.lower()
+        anim = self._pill_anim
+        start = pill.geometry()
+        if animated and start.width() > 10 and start != target:
+            anim.stop()
+            anim.setStartValue(start)
+            anim.setEndValue(target)
+            anim.start()
+        else:
+            anim.stop()
+            pill.setGeometry(target)
+
+    def _set_page(self, key: str, animate: bool = True,
+                  open_groups: Optional[bool] = None) -> None:
+        menu = getattr(self, "_rail_menu", None)
+        if menu is not None:
+            menu.hide()
         self._current_page = key
+        if open_groups is not None:
+            self._groups_open[key] = bool(open_groups)
         for k, btn in self._nav_buttons.items():
             btn.set_active(k == key)
+        self._refresh_group_visibility()
+        self.set_active_group(key, self._group_active.get(key, ""))
+        self._sync_pill(animate)
 
+    # ---- 导航交互 ----
     def _on_nav_click(self, key: str) -> None:
-        # 收起成图标栏后点击图标只做切页，保持图标栏状态（不再自动展开）
-        self._set_current(key)
+        # 图标轨（文字已隐藏）：点击图标切页后弹出二级菜单浮层，
+        # 这样收起状态下也能选到分组，同时不把侧栏强行撑开。
+        if self._rail:
+            if key != self._current_page:
+                self._set_page(key, animate=True)
+                self.page_selected.emit(key)
+            self._show_rail_group_menu(key)
+            return
+        if key == self._current_page:
+            # 点当前一级菜单只保持高亮，不自动展开二级菜单
+            return
+        # 切换一级菜单：只做高亮 + 背景滑动，二级菜单交给右侧箭头控制
+        self._set_page(key, animate=True)
         self.page_selected.emit(key)
+
+    def _show_rail_group_menu(self, key: str) -> None:
+        """图标轨下点击一级菜单：在图标右侧弹出该页的二级菜单。"""
+        subs = [(gk, sub) for (pk, gk), sub in self._sub_buttons.items()
+                if pk == key]
+        if not subs:
+            return
+        menu = getattr(self, "_rail_menu", None)
+        if menu is None:
+            menu = QMenu(self)
+            self._rail_menu = menu
+        menu.clear()
+        active = self._group_active.get(key, "")
+        for group_key, sub in subs:
+            action = menu.addAction(f"{sub._icon}  {sub._title}")
+            action.setCheckable(True)
+            action.setChecked(group_key == active)
+            action.triggered.connect(
+                lambda _checked=False, pk=key, gk=group_key:
+                self._on_rail_group_pick(pk, gk))
+        btn = self._nav_buttons.get(key)
+        if btn is None:
+            return
+        menu.popup(btn.mapToGlobal(QPoint(btn.width() + 4, 0)))
+
+    def _on_rail_group_pick(self, page_key: str, group_key: str) -> None:
+        self.set_active_group(page_key, group_key)
+        self.group_selected.emit(page_key, group_key)
+
+    def _on_arrow_click(self, key: str) -> None:
+        """右侧小箭头：展开 / 收起该页二级菜单（切到该页时同时切页）。"""
+        if key != self._current_page:
+            self._set_page(key, animate=True, open_groups=True)
+            self.page_selected.emit(key)
+            return
+        self._groups_open[key] = not self._groups_open.get(key, False)
+        self._refresh_group_visibility()
+        self._sync_pill(False)
 
     # ---- 供 MainWindow 调用 ----
     def select_page(self, key: str) -> None:
         """程序切换页面：只高亮导航项（不重复发 page_selected）。"""
         if key not in self._nav_buttons:
             return
-        self._set_current(key)
+        self._set_page(key, animate=True)
 
     def active_page(self) -> str:
         return self._current_page
@@ -2616,8 +3197,8 @@ class BottomDock(QFrame):
             pen = QPen(glow_color)
             pen.setWidthF(2.2)
             painter.setPen(pen)
-            painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6),
-                                    14.0, 14.0)
+            painter.drawPath(squircle_path(
+                rect.adjusted(0.6, 0.6, -0.6, -0.6), 14.0))
 
     def changeEvent(self, event):
         super().changeEvent(event)

@@ -3,6 +3,7 @@ import os
 import glob
 import html
 import logging
+import math
 import re
 import threading
 import time
@@ -191,6 +192,268 @@ def _compact_btn_css() -> str:
     )
 
 
+_AGENT_CALL_WORKERS: Set["AgentCallWorker"] = set()
+
+
+def wait_agent_workers(timeout_ms: int = 10000) -> None:
+    """退出前等待后台 Agent 请求结束，避免 QThread 运行中被销毁导致崩溃。"""
+    deadline = time.monotonic() + max(0, int(timeout_ms)) / 1000.0
+    for worker in list(_AGENT_CALL_WORKERS):
+        try:
+            if worker.isRunning():
+                remaining = int((deadline - time.monotonic()) * 1000)
+                if remaining <= 0:
+                    break
+                worker.wait(remaining)
+        except RuntimeError:
+            continue
+
+
+class AgentCallWorker(QThread):
+    """后台执行 Agent 网络调用，避免域名不通时阻塞界面。"""
+
+    done = pyqtSignal(bool, object, str)
+
+    def __init__(self, func, parent=None):
+        super().__init__(parent)
+        self._func = func
+        _AGENT_CALL_WORKERS.add(self)
+
+    def run(self):
+        try:
+            self.done.emit(True, self._func(), "")
+        except Exception as exc:
+            self.done.emit(False, None, str(exc))
+        finally:
+            _AGENT_CALL_WORKERS.discard(self)
+
+
+class AgentIdLookupDialog(QDialog):
+    """查询 Agent WeChat 的群 / 联系人 ID（供 WPS、第三方系统填写）。"""
+
+    def __init__(self, base_url: str = "", token: str = "",
+                 account: str = "", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("查询 Agent WeChat 群/联系人 ID")
+        self.resize(640, 480)
+        self._base_url = str(base_url or "").strip()
+        self._token = str(token or "").strip()
+        self._account = str(account or "").strip()
+        self._groups: List[dict] = []
+
+        layout = QVBoxLayout(self)
+
+        search_row = QHBoxLayout()
+        search_row.addWidget(QLabel("搜索名称:"))
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("输入群名或人名，留空显示全部群")
+        search_row.addWidget(self.search_edit, 1)
+        self.search_btn = QPushButton("查询")
+        search_row.addWidget(self.search_btn)
+        layout.addLayout(search_row)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["名称", "类型", "ID"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.setMinimumHeight(260)
+        layout.addWidget(self.table, 1)
+
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        ui_theme.apply_tone(self.status, "muted", small=True)
+        layout.addWidget(self.status)
+
+        tip = QLabel(
+            "群 ID 以 @chatroom 结尾；联系人是账号 ID（wxid_... 或用户名）。\n"
+            "WPS 等外部系统需要填这里的 ID；本软件内部可直接填群名/人名。")
+        tip.setWordWrap(True)
+        ui_theme.apply_tone(tip, "muted", small=True)
+        layout.addWidget(tip)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.copy_btn = QPushButton("复制选中 ID")
+        buttons.addWidget(self.copy_btn)
+        close_btn = QPushButton("关闭")
+        buttons.addWidget(close_btn)
+        layout.addLayout(buttons)
+
+        self.search_btn.clicked.connect(self._search)
+        self.search_edit.returnPressed.connect(self._search)
+        self.copy_btn.clicked.connect(self._copy_selected)
+        self.table.cellDoubleClicked.connect(self._on_double_click)
+        close_btn.clicked.connect(self.accept)
+        self._worker = None
+        self._contact_worker = None
+        self._pending_keyword = ""
+        self._pending_seq = 0
+        self._search_seq = 0
+        QTimer.singleShot(60, self._load_groups)
+
+    # ------------------------------------------------------------ 数据加载
+    def _client(self):
+        from modules.agent_wechat import AgentWeChatClient
+        return AgentWeChatClient(self._base_url, self._token,
+                                 self._account, timeout=8.0)
+
+    @staticmethod
+    def _name_of(item: dict) -> str:
+        for key in ("displayName", "nickname", "remark", "alias",
+                    "name", "title", "username", "id"):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+
+    @staticmethod
+    def _id_of(item: dict) -> str:
+        return str(item.get("id") or item.get("username") or "").strip()
+
+    @staticmethod
+    def _kind_of(thread_id: str) -> str:
+        return "群聊" if thread_id.endswith("@chatroom") else "联系人"
+
+    def _load_groups(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self.status.setText("正在读取群列表…")
+        self.search_btn.setEnabled(False)
+        worker = AgentCallWorker(
+            lambda: self._client().list_groups(), QApplication.instance())
+        self._worker = worker
+        worker.done.connect(self._on_groups_loaded)
+        worker.finished.connect(self._on_groups_worker_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_groups_loaded(self, ok: bool, result, error: str) -> None:
+        self.search_btn.setEnabled(True)
+        if not ok:
+            self.status.setText(f"❌ 读取群列表失败：{error}")
+            return
+        self._groups = list(result or [])
+        self._render(self._groups)
+        self.status.setText(
+            f"✅ 已读取 {len(self._groups)} 个群；"
+            f"输入名称可搜索联系人")
+
+    def _on_groups_worker_finished(self) -> None:
+        self._worker = None
+
+    def _search(self):
+        keyword = self.search_edit.text().strip()
+        if not keyword:
+            self._render(self._groups)
+            self.status.setText(
+                f"共 {len(self._groups)} 个群；输入名称可搜索联系人")
+            return
+
+        # 序号防止旧请求晚返回覆盖新结果
+        self._search_seq += 1
+        seq = self._search_seq
+        self._pending_keyword = keyword
+        self._pending_seq = seq
+        self.search_btn.setEnabled(False)
+        self.status.setText("正在搜索联系人…")
+        worker = AgentCallWorker(
+            lambda: self._client().search_contacts(keyword),
+            QApplication.instance())
+        self._contact_worker = worker
+        worker.done.connect(self._on_contacts_loaded)
+        worker.finished.connect(self._on_contacts_worker_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_contacts_worker_finished(self) -> None:
+        self._contact_worker = None
+
+    def _on_contacts_loaded(self, ok: bool, result, error: str) -> None:
+        self.search_btn.setEnabled(True)
+        if self._pending_seq != self._search_seq:
+            return
+        keyword = self._pending_keyword
+        lowered = keyword.casefold()
+
+        rows = []
+        for item in self._groups:
+            name = self._name_of(item)
+            if lowered in name.casefold():
+                rows.append(item)
+        note = ""
+        if ok:
+            rows.extend(result or [])
+        else:
+            note = f"（联系人搜索失败：{error}）"
+
+        seen = set()
+        unique = []
+        for item in rows:
+            thread_id = self._id_of(item)
+            if not thread_id or thread_id in seen:
+                continue
+            seen.add(thread_id)
+            unique.append(item)
+
+        self._render(unique)
+        if not unique:
+            self.status.setText(f"未找到匹配的群或联系人{note}")
+        else:
+            self.status.setText(
+                f"✅ 找到 {len(unique)} 条，双击或选中后点「复制选中 ID」{note}")
+
+    def _render(self, items: List[dict]) -> None:
+        rows = []
+        for item in items:
+            thread_id = self._id_of(item)
+            if not thread_id:
+                continue
+            rows.append((self._name_of(item) or "(未命名)",
+                         self._kind_of(thread_id), thread_id))
+        # 群聊排前面，再按名称排序，方便查找
+        rows.sort(key=lambda row: (row[1] != "群聊", row[0].casefold()))
+        self.table.setRowCount(len(rows))
+        for index, (name, kind, thread_id) in enumerate(rows):
+            name_item = QTableWidgetItem(name)
+            name_item.setData(Qt.ItemDataRole.UserRole, thread_id)
+            self.table.setItem(index, 0, name_item)
+            self.table.setItem(index, 1, QTableWidgetItem(kind))
+            self.table.setItem(index, 2, QTableWidgetItem(thread_id))
+
+    # ------------------------------------------------------------ 交互
+    def _selected_id(self) -> str:
+        row = self.table.currentRow()
+        if row < 0:
+            return ""
+        item = self.table.item(row, 0)
+        return str(item.data(Qt.ItemDataRole.UserRole) or "") if item else ""
+
+    def _copy_selected(self) -> None:
+        thread_id = self._selected_id()
+        if not thread_id:
+            self.status.setText("请先选中一行")
+            return
+        QApplication.clipboard().setText(thread_id)
+        self.status.setText(f"✅ 已复制：{thread_id}")
+
+    def _on_double_click(self, row: int, _column: int) -> None:
+        item = self.table.item(row, 0)
+        thread_id = str(item.data(Qt.ItemDataRole.UserRole) or "") if item else ""
+        if not thread_id:
+            return
+        QApplication.clipboard().setText(thread_id)
+        self.status.setText(f"✅ 已复制：{thread_id}")
+
+
 class AgentGroupMemberPicker(QDialog):
     """从 Agent WeChat API 读取群成员，多选后返回昵称列表。
 
@@ -219,9 +482,17 @@ class AgentGroupMemberPicker(QDialog):
         ui_theme.apply_tone(self.status, "muted", small=True)
         layout.addWidget(self.status)
 
+        search_row = QHBoxLayout()
+        search_row.addWidget(QLabel("搜索成员:"))
+        self.member_search = QLineEdit()
+        self.member_search.setPlaceholderText("输入昵称过滤，勾选要 @ 的人")
+        search_row.addWidget(self.member_search, 1)
+        layout.addLayout(search_row)
+
         self.members_list = QListWidget()
+        # 用复选框勾选，不再依赖反色高亮，选中状态更直观
         self.members_list.setSelectionMode(
-            QListWidget.SelectionMode.MultiSelection)
+            QListWidget.SelectionMode.NoSelection)
         layout.addWidget(self.members_list)
 
         buttons = QDialogButtonBox(
@@ -233,41 +504,91 @@ class AgentGroupMemberPicker(QDialog):
         layout.addWidget(buttons)
 
         self.load_btn.clicked.connect(self._load_members)
+        self.member_search.textChanged.connect(self._apply_member_filter)
+        self.members_list.itemChanged.connect(self._on_member_checked)
+        self._member_total = 0
+        self._member_worker = None
 
     def _load_members(self):
         group = self.group_edit.text().strip()
         if not group:
             self.status.setText("请先填写群名称或群 ID")
             return
+        if self._member_worker is not None and self._member_worker.isRunning():
+            return
         self.status.setText("正在读取…")
+        self.load_btn.setEnabled(False)
         self.members_list.clear()
-        try:
+        self._member_total = 0
+
+        def job():
             from modules.agent_wechat import AgentWeChatClient
             settings = ConfigManager().load_global_settings()
             client = AgentWeChatClient(
                 settings.get("agent_api_base_url", ""),
                 settings.get("agent_api_token", ""),
                 settings.get("agent_api_account", ""),
-                timeout=15.0,
+                timeout=8.0,
             )
             thread_id = client.find_thread(group)
-            members = client.list_members(thread_id)
-            for m in members:
-                name = str(
-                    m.get("displayName") or m.get("nickname") or m.get("remark")
-                    or m.get("alias") or m.get("id") or ""
-                ).strip()
-                item = QListWidgetItem(name or "(未命名成员)")
-                item.setData(Qt.ItemDataRole.UserRole, name)
-                self.members_list.addItem(item)
-            self.status.setText(
-                f"✅ 已读取 {len(members)} 位成员，可多选后点「确定」填入 @成员")
-        except Exception as exc:
-            self.status.setText(f"❌ 读取失败：{exc}")
+            return client.list_members(thread_id)
+
+        worker = AgentCallWorker(job, QApplication.instance())
+        self._member_worker = worker
+        worker.done.connect(self._on_members_loaded)
+        worker.finished.connect(self._on_members_worker_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_members_worker_finished(self) -> None:
+        self._member_worker = None
+
+    def _on_members_loaded(self, ok: bool, result, error: str) -> None:
+        self.load_btn.setEnabled(True)
+        if not ok:
+            self.status.setText(f"❌ 读取失败：{error}")
+            return
+        self.members_list.blockSignals(True)
+        for m in list(result or []):
+            name = str(
+                m.get("displayName") or m.get("nickname") or m.get("remark")
+                or m.get("alias") or m.get("id") or ""
+            ).strip()
+            item = QListWidgetItem(name or "(未命名成员)")
+            item.setData(Qt.ItemDataRole.UserRole, name)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            self.members_list.addItem(item)
+        self.members_list.blockSignals(False)
+        self._member_total = self.members_list.count()
+        self.member_search.clear()
+        self._apply_member_filter()
+        self._refresh_member_status()
+
+    def _apply_member_filter(self) -> None:
+        keyword = self.member_search.text().strip().casefold()
+        for index in range(self.members_list.count()):
+            item = self.members_list.item(index)
+            name = str(item.data(Qt.ItemDataRole.UserRole) or "").casefold()
+            item.setHidden(bool(keyword) and keyword not in name)
+
+    def _on_member_checked(self, _item) -> None:
+        self._refresh_member_status()
+
+    def _refresh_member_status(self) -> None:
+        checked = sum(
+            1 for index in range(self.members_list.count())
+            if self.members_list.item(index).checkState()
+            == Qt.CheckState.Checked)
+        self.status.setText(
+            f"✅ 已读取 {self._member_total} 位成员，已勾选 {checked} 位")
 
     def selected_names(self) -> List[str]:
         names = []
-        for item in self.members_list.selectedItems():
+        for index in range(self.members_list.count()):
+            item = self.members_list.item(index)
+            if item.checkState() != Qt.CheckState.Checked:
+                continue
             name = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
             if name:
                 names.append(name)
@@ -338,6 +659,10 @@ class ChipSection(QWidget):
 
     def __init__(self, parent=None, collapsed: bool = False):
         super().__init__(parent)
+        # 浅色线条卡片：每个功能模块用 1px 细描边勾勒（QSS 见 ui_theme）
+        self.setObjectName("SectionCard")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setProperty("section_expanded", True)
         self._collapsed = False
         self._title_text = ""
         self._chip: Optional[QPushButton] = None
@@ -400,6 +725,17 @@ class ChipSection(QWidget):
     def is_collapsed(self) -> bool:
         return self._collapsed
 
+    def _sync_divider(self) -> None:
+        """只有展开的模块才显示底部浅色分割线，折叠模块不留下空线条。"""
+        expanded = not self._collapsed
+        if bool(self.property("section_expanded")) == expanded:
+            return
+        self.setProperty("section_expanded", expanded)
+        style = self.style()
+        style.unpolish(self)
+        style.polish(self)
+        self.update()
+
     def _kill_anim(self) -> None:
         """停止进行中的折叠动画并解除高度限制（stop 不触发 finished，
         可防止旧动画结束回调把内容显示状态写反）。"""
@@ -429,6 +765,7 @@ class ChipSection(QWidget):
         # 必须先终止旧动画，否则旧动画结束回调会把内容显示状态写反
         self._kill_anim()
         self._collapsed = collapsed
+        self._sync_divider()
         self._content.setVisible(not collapsed)
         self.collapsedChanged.emit(collapsed)
         self._notify_window(not collapsed)
@@ -461,6 +798,7 @@ class ChipSection(QWidget):
                 cur_max = 0
 
         self._collapsed = collapsed
+        self._sync_divider()
         self.collapsedChanged.emit(collapsed)
 
         content.setVisible(True)
@@ -5737,8 +6075,10 @@ class ToastNotification(QFrame):
                     # 已点击 X 但 C++ 对象可能尚未 deleteLater：不能重新 show，
                     # 否则随后仍会被销毁，落到下面补发一张普通结果通知。
                 else:
-                    # 同一张卡片已完成：重复完成信号直接忽略，避免双通知
-                    return toast
+                    # 正常完成的卡片：重复完成信号直接忽略，避免双通知；
+                    # 运行中被关闭/销毁的卡片则继续走下面的补发通知。
+                    if getattr(toast, "_finished", False):
+                        return toast
             except (RuntimeError, AttributeError):
                 pass
         return cls.show_toast(
@@ -5769,6 +6109,8 @@ class ToastNotification(QFrame):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self._duration = duration
         self._closing = False
+        self._closed = False
+        self._finished = False
         self._running = bool(running)
         self._role = str(role or "task")
         self._recent_logs = []
@@ -5937,9 +6279,20 @@ class ToastNotification(QFrame):
         except Exception:
             return str(text)
 
+    def _ui_alive(self) -> bool:
+        """卡片底层控件是否仍存在（关闭后 WA_DeleteOnClose 会销毁 C++ 对象）。"""
+        try:
+            self._title_label.objectName()
+            return True
+        except RuntimeError:
+            self._running = False
+            self._closing = True
+            self._closed = True
+            return False
+
     def update_progress(self, current, total, text: str = "") -> None:
         """更新任务进度；total<=0 时使用忙碌条，不伪造百分比。"""
-        if not self._running:
+        if not self._running or self._closing or self._closed or not self._ui_alive():
             return
         try:
             total = int(total or 0)
@@ -5969,7 +6322,7 @@ class ToastNotification(QFrame):
         - 日志长时自动换行，不截断成“…”，能看到具体的写入行内容；
         - 卡片日志框尺寸固定，进度条和日志区位置不随文字长短变化。
         """
-        if not self._running or not self._recent_logs:
+        if not self._running or not self._recent_logs or not self._ui_alive():
             return
         try:
             self._log_label.ensurePolished()
@@ -5993,12 +6346,22 @@ class ToastNotification(QFrame):
                     break
                 chosen = trial
             self._log_label.setText("\n".join(chosen))
+        except RuntimeError:
+            # 卡片已被销毁，停止后续日志更新（避免异常反复刷屏）
+            self._running = False
+            self._closing = True
+            self._closed = True
         except Exception:
-            self._log_label.setText("\n".join(self._recent_logs[-3:]))
+            try:
+                self._log_label.setText("\n".join(self._recent_logs[-3:]))
+            except RuntimeError:
+                self._running = False
+                self._closing = True
+                self._closed = True
 
     def append_log(self, message) -> None:
         """保留最近若干行日志，自动换行塞进固定日志框，卡片内部尺寸不变。"""
-        if not self._running:
+        if not self._running or self._closing or self._closed or not self._ui_alive():
             return
         lines = [line.strip()[:120] for line in str(message or "").splitlines()
                  if line.strip()]
@@ -6010,9 +6373,10 @@ class ToastNotification(QFrame):
     def finish(self, title: str, message: str, *,
                success: bool = True, duration: int = 8000) -> None:
         """运行卡片原位切换为结果卡片，沿用原成功/失败关闭规则。"""
-        if not self._running:
+        if not self._running or self._closing or self._closed or not self._ui_alive():
             return
         self._running = False
+        self._finished = True
         self._closing = False
         # 运行态限制过进度文字为单行，切换结果时恢复为可换行，避免长结果被裁掉
         self._msg_label.setMinimumHeight(0)
@@ -6068,6 +6432,11 @@ class ToastNotification(QFrame):
             pass
 
     def closeEvent(self, event):
+        # WA_DeleteOnClose 关闭后会销毁 C++ 控件；先标记关闭态，
+        # 避免后台线程继续 append_log / update_progress 访问已删除对象。
+        # 注意不要改 _running：finish_progress 需要据此补发“已提前关闭”的结果通知。
+        self._closing = True
+        self._closed = True
         super().closeEvent(event)
         # 本卡片关掉后，其余卡片重新贴回右下角（否则会留下悬空的位置）
         QTimer.singleShot(0, ToastNotification._reposition_all)
@@ -8393,6 +8762,31 @@ class MonitorTab(QWidget):
         col_layout.addWidget(self.extract_cols_list)
         self._add_col_input_row(col_layout, self.extract_cols_list)
 
+        # 可选排序：清洗后的行先按该列排序，再统一生成文字/图片/表格文件/智能表格。
+        sort_row = QHBoxLayout()
+        self.monitor_sort_check = QCheckBox("按列排序输出")
+        self.monitor_sort_check.setToolTip(
+            "勾选后，本轮新增行先按所选列排序，再写入文字、图片、表格文件和智能表格。\n"
+            "时间列按日期时间比较，数字列按数值比较，其余按文本比较。")
+        sort_row.addWidget(self.monitor_sort_check)
+        sort_row.addWidget(QLabel("排序列:"))
+        self.monitor_sort_column_combo = QComboBox()
+        self.monitor_sort_column_combo.setEditable(True)
+        self.monitor_sort_column_combo.setInsertPolicy(
+            QComboBox.InsertPolicy.NoInsert)
+        self.monitor_sort_column_combo.setPlaceholderText("输入或选择列名…")
+        self.monitor_sort_column_combo.setEnabled(False)
+        sort_row.addWidget(self.monitor_sort_column_combo, 1)
+        self.monitor_sort_order_combo = QComboBox()
+        self.monitor_sort_order_combo.addItem("升序", "asc")
+        self.monitor_sort_order_combo.addItem("降序", "desc")
+        self.monitor_sort_order_combo.setEnabled(False)
+        sort_row.addWidget(self.monitor_sort_order_combo)
+        col_layout.addLayout(sort_row)
+        self.monitor_sort_check.toggled.connect(
+            lambda on: (self.monitor_sort_column_combo.setEnabled(on),
+                        self.monitor_sort_order_combo.setEnabled(on)))
+
         col_layout.addWidget(QLabel("对比列（决定「新增」依据；留空 = 比对全部列）:"))
         self.compare_cols_list = QListWidget()
         self.compare_cols_list.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
@@ -8654,6 +9048,10 @@ class MonitorTab(QWidget):
         self.text_title_edit.textChanged.connect(mark)
         self.text_detail_check.stateChanged.connect(mark)
         self.remark_edit.textChanged.connect(mark)
+        self.monitor_agent_api_check.stateChanged.connect(mark)
+        self.monitor_sort_check.stateChanged.connect(mark)
+        self.monitor_sort_column_combo.currentTextChanged.connect(mark)
+        self.monitor_sort_order_combo.currentIndexChanged.connect(mark)
         self.include_subdir_check.stateChanged.connect(mark)
         self.strip_space_check.stateChanged.connect(mark)
         self.drop_empty_check.stateChanged.connect(mark)
@@ -8944,6 +9342,15 @@ class MonitorTab(QWidget):
                     if str(h).strip() and str(h) not in seen:
                         combo.addItem(str(h))
                         seen.add(str(h))
+            # 排序列下拉候选同样回填表头
+            sort_seen = set(
+                self.monitor_sort_column_combo.itemText(i)
+                for i in range(self.monitor_sort_column_combo.count()))
+            for h in headers:
+                hs = str(h).strip()
+                if hs and hs not in sort_seen:
+                    self.monitor_sort_column_combo.addItem(hs)
+                    sort_seen.add(hs)
             self.filter_column_loaded = True
             if self._sheet_combo_value(self.sheet_combo):
                 self.log(f"已读取 {os.path.basename(file_path)} 的表头 {len(headers)} 列")
@@ -9118,6 +9525,18 @@ class MonitorTab(QWidget):
             self.text_title_edit.setPlainText(task.text_title)
             self.text_detail_check.setChecked(task.text_detail)
             self.remark_edit.setText(task.remark_text)
+            self.monitor_sort_check.setChecked(
+                bool(getattr(task, "sort_enabled", False)))
+            self.monitor_sort_column_combo.setCurrentText(
+                str(getattr(task, "sort_column", "") or ""))
+            _idx_sort = self.monitor_sort_order_combo.findData(
+                str(getattr(task, "sort_order", "asc") or "asc"))
+            self.monitor_sort_order_combo.setCurrentIndex(
+                _idx_sort if _idx_sort >= 0 else 0)
+            self.monitor_sort_column_combo.setEnabled(
+                self.monitor_sort_check.isChecked())
+            self.monitor_sort_order_combo.setEnabled(
+                self.monitor_sort_check.isChecked())
             idx_order = self.send_order_combo.findData(
                 getattr(task, "send_order", None))
             self.send_order_combo.setCurrentIndex(idx_order if idx_order >= 0 else 0)
@@ -9234,6 +9653,9 @@ class MonitorTab(QWidget):
         task.text_title = self.text_title_edit.toPlainText().strip()
         task.text_detail = self.text_detail_check.isChecked()
         task.remark_text = self.remark_edit.text().strip()
+        task.sort_enabled = self.monitor_sort_check.isChecked()
+        task.sort_column = self.monitor_sort_column_combo.currentText().strip()
+        task.sort_order = self.monitor_sort_order_combo.currentData() or "asc"
         task.send_order = list(
             self.send_order_combo.currentData() or ["text", "image", "attachment"])
         task.airsync_enabled = self.airsync_check.isChecked()
@@ -9385,6 +9807,9 @@ class MonitorTab(QWidget):
             self.text_title_edit.clear()
             self.text_detail_check.setChecked(True)
             self.remark_edit.clear()
+            self.monitor_sort_check.setChecked(False)
+            self.monitor_sort_column_combo.setCurrentText("")
+            self.monitor_sort_order_combo.setCurrentIndex(0)
             self.send_order_combo.setCurrentIndex(0)
             self.airsync_check.setChecked(False)
             self.airsync_webhook_edit.clear()
@@ -9978,6 +10403,16 @@ class GlobalSettingsTab(QWidget):
         ui_theme.apply_tone(self.agent_status_label, "muted", small=True)
         agl.addWidget(self.agent_status_label)
 
+        ag_id_row = QHBoxLayout()
+        self.agent_id_btn = QPushButton("查询群/联系人 ID")
+        self.agent_id_btn.setToolTip(
+            "读取当前 Agent WeChat 服务的群和联系人 ID。\n"
+            "WPS 等外部系统调用发送接口时需要填群 ID（xxx@chatroom）；\n"
+            "可输入群名/人名搜索，选中后复制。")
+        ag_id_row.addWidget(self.agent_id_btn)
+        ag_id_row.addStretch(1)
+        agl.addLayout(ag_id_row)
+
         agent_tip = QLabel(
             "在手动发送 / 定时任务 / 监控任务里可各自勾选「通过 Agent WeChat API 发送」。\n"
             "该通道直接调用你自建的 agent-wechat HTTP 服务，无需微信桌面窗口；"
@@ -10175,6 +10610,7 @@ class GlobalSettingsTab(QWidget):
         self.agent_token_edit.editingFinished.connect(self._on_debounced_change)
         self.agent_account_edit.editingFinished.connect(self._on_debounced_change)
         self.agent_test_btn.clicked.connect(self._on_test_agent_api)
+        self.agent_id_btn.clicked.connect(self._open_agent_id_lookup)
         self.agent_watch_check.toggled.connect(self._on_immediate_change)
         self.agent_watch_interval_spin.valueChanged.connect(
             self._on_immediate_change)
@@ -10707,38 +11143,59 @@ class GlobalSettingsTab(QWidget):
         except Exception:
             pass
 
+    def _open_agent_id_lookup(self):
+        """打开群/联系人 ID 查询窗口（使用当前表单里未保存的连接信息）。"""
+        dlg = AgentIdLookupDialog(
+            self.agent_base_edit.text().strip(),
+            self.agent_token_edit.text().strip(),
+            self.agent_account_edit.text().strip(),
+            self,
+        )
+        dlg.exec()
+
     def _on_test_agent_api(self):
-        """测试 Agent WeChat API 连通性（同步，超时 8 秒）。
+        """测试 Agent WeChat API 连通性（后台线程，避免卡住界面）。"""
+        worker = getattr(self, "_agent_test_worker", None)
+        if worker is not None and worker.isRunning():
+            return
 
-        以 /v1/accounts 能否取到账号为准（这才是真正发送用的接口）；
-        /health 仅作辅助信息，失败不影响判定（不同部署路径可能不同）。
-        """
         from modules.agent_wechat import AgentWeChatClient
+        base = self.agent_base_edit.text().strip()
+        token = self.agent_token_edit.text()
+        account = self.agent_account_edit.text().strip()
 
-        self.agent_test_btn.setEnabled(False)
-        self.agent_status_label.setText("正在连接…")
-        try:
-            client = AgentWeChatClient(
-                self.agent_base_edit.text().strip(),
-                self.agent_token_edit.text(),
-                self.agent_account_edit.text().strip(),
-                timeout=8.0,
-            )
+        def job():
+            client = AgentWeChatClient(base, token, account, timeout=8.0)
             client.ensure_account()
             try:
                 client.health()
                 health_txt = "health ok"
             except Exception as exc:
                 health_txt = f"health 检查失败（不影响发送）：{exc}"
+            return client.account, health_txt
+
+        self.agent_test_btn.setEnabled(False)
+        self.agent_status_label.setText("正在连接…")
+        worker = AgentCallWorker(job, self)
+        self._agent_test_worker = worker
+        worker.done.connect(self._on_agent_test_done)
+        worker.finished.connect(self._on_agent_test_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_agent_test_done(self, ok: bool, result, error: str) -> None:
+        self.agent_test_btn.setEnabled(True)
+        if ok:
+            account, health_txt = result
             self.agent_status_label.setText(
-                f"✅ 连接成功，account={client.account}（{health_txt}）"
-            )
-            logger.info("[Agent API] 测试连接成功 account=%s", client.account)
-        except Exception as exc:
-            self.agent_status_label.setText(f"❌ 连接失败：{exc}")
-            logger.warning("[Agent API] 测试连接失败：%s", exc)
-        finally:
-            self.agent_test_btn.setEnabled(True)
+                f"✅ 连接成功，account={account}（{health_txt}）")
+            logger.info("[Agent API] 测试连接成功 account=%s", account)
+        else:
+            self.agent_status_label.setText(f"❌ 连接失败：{error}")
+            logger.warning("[Agent API] 测试连接失败：%s", error)
+
+    def _on_agent_test_finished(self) -> None:
+        self._agent_test_worker = None
 
     def set_agent_watch_status(self, ok: bool, detail: str, ts: str = ""):
         """更新「最近检测」状态（由 MainWindow 的掉线探测回调调用）。"""
@@ -10832,8 +11289,9 @@ class MainWindow(QMainWindow):
             self.windowFlags() | Qt.WindowType.FramelessWindowHint)
         self.setGeometry(50, 50, 1180, 820)
         # 弹性窗口最小地板：折叠后可缩到这个尺寸，不至于过小
-        # （左侧导航 + 底部日志坞常驻，地板需相应放大）
-        self.setMinimumSize(760, 470)
+        # （左侧导航固定 42px 图标 + 快捷操作 + 底部日志坞常驻，
+        #  地板 680 才能保证导航不被挤压/遮挡）
+        self.setMinimumSize(760, 680)
         # 无边框窗口的边缘缩放热区（懒创建，见 _install_edge_handles）
         self._edge_handles: Dict[str, ui_shell.WindowEdgeHandle] = {}
         self._closing_requested = False
@@ -10980,6 +11438,8 @@ class MainWindow(QMainWindow):
                 tabs = ui_shell.SectionTabs(spec)
                 tabs.section_selected.connect(
                     lambda section, k=key: self._on_section_chip(k, section))
+                tabs.active_changed.connect(
+                    lambda section, k=key: self._on_section_active_changed(k, section))
                 lay.addWidget(tabs, 0, Qt.AlignmentFlag.AlignLeft)
                 self.section_tabs[key] = tabs
             lay.addWidget(scroll, 1)
@@ -11080,10 +11540,29 @@ class MainWindow(QMainWindow):
             {"key": "send", "icon": "📊", "title": "数据发送"},
             {"key": "schedule", "icon": "⏰", "title": "定时发送"},
             {"key": "monitor", "icon": "📡", "title": "监控轮询"},
-            {"key": "settings", "icon": "⚙️", "title": "全量设置"},
+            # 设置属于系统区，用一条细分隔线与业务页分开
+            {"key": "settings", "icon": "⚙️", "title": "全量设置",
+             "group_start": True},
         ]
         self.nav = ui_shell.SideNavPanel(nav_spec)
         self.nav.page_selected.connect(self._on_nav_page)
+        self.nav.group_selected.connect(self._on_nav_group)
+        self.nav.quick_action.connect(self._on_nav_quick_action)
+        self.nav.layout_needed.connect(self._on_nav_layout_needed)
+
+        # 二级菜单（分组）挂到左侧导航：当前页手风琴展开，其余页收起
+        for key, tab in (
+            ("send", self.table_filter_tab),
+            ("schedule", self.schedule_tab),
+            ("monitor", self.monitor_tab),
+            ("settings", self.global_settings_tab),
+        ):
+            groups = []
+            for index, (title, _items) in enumerate(
+                    list(getattr(tab, "section_spec", []) or [])):
+                icon, label = self._split_group_title(title)
+                groups.append((f"group{index}", icon, label))
+            self.nav.set_groups(key, groups)
 
         # 小节按钮 → 页面内折叠面板的映射（手风琴：只展开对应面板，其余收起）
         self._section_groups: Dict[str, Dict[str, List[Any]]] = {}
@@ -11290,6 +11769,67 @@ class MainWindow(QMainWindow):
         if switched and ensure:
             self._ensure_page_visible(key)
 
+    def _on_nav_quick_action(self, key: str) -> None:
+        """左侧图标轨的快捷操作：点击直接执行，不切换页面。"""
+        if key == "standby":
+            self._set_standby(not getattr(self, "_standby_mode", False))
+        elif key == "theme":
+            self._on_theme_toggled()
+        elif key == "web":
+            self._open_web_page()
+
+    @staticmethod
+    def _split_group_title(title: str) -> Tuple[str, str]:
+        """把「📄 数据与筛选」拆成图标和文字；没有空格时首字符当图标。"""
+        text = str(title or "分组").strip()
+        parts = text.split(" ", 1)
+        if len(parts) == 2 and parts[0] and parts[1].strip():
+            return parts[0].strip(), parts[1].strip()
+        return text[:1], text[1:].strip()
+
+    def _on_nav_layout_needed(self):
+        """左侧导航内容变高（如展开二级菜单）时，按需把窗口撑高。
+
+        品牌区始终显示，导航高度不足时不能靠隐藏内容解决，只能让窗口自适应。
+        """
+        if getattr(self, "_standby_mode", False):
+            return
+        if getattr(self, "_nav_fit_pending", False):
+            return
+        if self.nav.minimumSizeHint().height() <= self.nav.height():
+            return
+        self._nav_fit_pending = True
+
+        def run():
+            self._nav_fit_pending = False
+            if getattr(self, "_standby_mode", False):
+                return
+            if self.nav.minimumSizeHint().height() > self.nav.height():
+                self.fit_to_content(None, animate_window=True)
+
+        QTimer.singleShot(0, run)
+
+    def _on_section_active_changed(self, page_key: str,
+                                   section_key: str) -> None:
+        """内容区小节选中态变化 → 同步左侧二级菜单高亮。"""
+        tabs = self.section_tabs.get(page_key)
+        if tabs is None:
+            return
+        self.nav.set_active_group(page_key, tabs.group_of(section_key))
+
+    def _on_nav_group(self, page_key: str, group_key: str) -> None:
+        """左侧二级菜单点击：切到该分组并展开组内第一个小节。"""
+        self._on_nav_page(page_key, ensure=False)
+        tabs = self.section_tabs.get(page_key)
+        if tabs is None:
+            return
+        sections = tabs.sections_of(group_key)
+        if not sections:
+            return
+        active = tabs.active()
+        target = active if tabs.group_of(active) == group_key else sections[0]
+        self._on_section_chip(page_key, target or sections[0])
+
     def _sync_section_tabs(self, key: str, preferred: Optional[str] = None) -> None:
         """同步顶部小节按钮选中态：优先用指定小节，否则取第一个展开分组。"""
         tabs = self.section_tabs.get(key)
@@ -11336,6 +11876,11 @@ class MainWindow(QMainWindow):
             return
         if any(not g.is_collapsed() for g in groups):
             self._sync_section_tabs(key)
+            # 左侧二级菜单展开后若导航高度不够，按最小尺寸重新适配窗口，
+            # 避免导航内容与底部快捷操作被挤压重叠；已经放得下则不动窗口。
+            if self.nav.minimumSizeHint().height() > self.nav.height():
+                QTimer.singleShot(
+                    0, lambda: self.fit_to_content(None, animate_window=True))
             return
         first = groups[0]
         first.set_collapsed(False, animate=True, accordion_close=False)
@@ -11349,8 +11894,12 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(500, lambda: self._scroll_section_into_view(key, first))
 
     def _on_section_chip(self, key: str, section: str):
-        """顶部小节按钮 → 展开对应折叠面板，其余同页面板手风琴收起。"""
+        """顶部小节胶囊 → 展开对应折叠面板，其余同页面板手风琴收起。"""
         self._on_nav_page(key, ensure=False)
+        tabs = self.section_tabs.get(key)
+        if tabs is not None and tabs.active() != section:
+            # 同步选中态（会顺带更新左侧二级菜单高亮）
+            tabs.set_active(section)
         widget = self._page_widget(key)
         if widget is None:
             return
@@ -11359,14 +11908,22 @@ class MainWindow(QMainWindow):
                    if g is not None]
         if not targets:
             return
-        for g in groups:
-            if g in targets:
-                if g.is_collapsed():
-                    # 一个小节可能对应多个面板（如「筛选对比」= 筛选与对比 + 列设置）：
-                    # 展开时关闭手风琴联动，否则后展开的面板会把前面的面板又收起来
-                    g.set_collapsed(False, animate=True, accordion_close=False)
-            elif not g.is_collapsed():
-                g.set_collapsed(True, animate=True)
+        # 一个小节可能对应多个面板：批量展开/折叠期间暂停折叠态回写，
+        # 否则先折叠的那块会让同步逻辑把选中态抢回旧小节（表现为左侧背景色不动）。
+        if tabs is not None:
+            tabs.begin_batch()
+        try:
+            for g in groups:
+                if g in targets:
+                    if g.is_collapsed():
+                        # 一个小节可能对应多个面板（如「筛选对比」= 筛选与对比 + 列设置）：
+                        # 展开时关闭手风琴联动，否则后展开的面板会把前面的面板又收起来
+                        g.set_collapsed(False, animate=True, accordion_close=False)
+                elif not g.is_collapsed():
+                    g.set_collapsed(True, animate=True)
+        finally:
+            if tabs is not None:
+                tabs.end_batch()
         QTimer.singleShot(0, lambda: self.fit_to_content(True, animate_window=True))
         # 展开动画 420ms + 窗口弹性动画 300ms 结束后，再把面板滚入可视区
         first = targets[0]
@@ -11560,11 +12117,51 @@ class MainWindow(QMainWindow):
             return QRegion(rect)
         radius = min(
             WINDOW_CORNER_RADIUS,
-            min(rect.width(), rect.height()) / 2.0,
+            rect.width() / 2.0,
+            rect.height() / 2.0,
         )
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(rect), radius, radius)
-        return QRegion(path.toFillPolygon().toPolygon())
+        return self._rounded_rect_region(rect, float(radius))
+
+    @staticmethod
+    def _rounded_rect_region(rect: QRect, radius: float) -> QRegion:
+        """按扫描行生成圆弧圆角区域，避免粗折线遮罩造成的颗粒感。
+
+        QRegion 本身只能表示整像素，无法抗锯齿；但按每一行用圆的精确
+        x 偏移生成 1px 高的矩形，边缘是一圈均匀的 1px 台阶，而不是
+        QPainterPath 默认扁平化后几条长弦切出来的硬折角。
+        """
+        if rect.width() <= 0 or rect.height() <= 0:
+            return QRegion()
+        r = max(0.0, min(radius, rect.width() / 2.0, rect.height() / 2.0))
+        if r < 1.0:
+            return QRegion(rect)
+
+        region = QRegion()
+        rows = int(math.ceil(r))
+        middle_top = rows
+        middle_h = rect.height() - rows * 2
+        if middle_h > 0:
+            region = QRegion(
+                QRect(rect.left(), rect.top() + middle_top,
+                      rect.width(), middle_h)
+            )
+        for y in range(rows):
+            # 取行中心到圆心的纵向距离，算该行圆弧的横向内缩量
+            dy = max(0.0, r - (y + 0.5))
+            inset = r - math.sqrt(max(0.0, r * r - dy * dy))
+            x = int(round(inset))
+            x = max(0, min(x, rect.width() // 2))
+            span = QRegion(
+                QRect(rect.left() + x, rect.top() + y,
+                      rect.width() - x * 2, 1)
+            )
+            region = region.united(span)
+            bottom_y = rect.bottom() - y
+            region = region.united(QRegion(
+                QRect(rect.left() + x, bottom_y,
+                      rect.width() - x * 2, 1)
+            ))
+        return region
 
     def _apply_window_mask(self) -> None:
         """把主窗口形状同步为圆角背板（最大化/全屏自动恢复整块矩形）。"""
@@ -11777,7 +12374,7 @@ class MainWindow(QMainWindow):
             return
         avail = screen.availableGeometry()
         w = max(760, min(int(width or self.width()), avail.width()))
-        h = max(470, min(target_h, avail.height()))
+        h = max(self.minimumHeight(), min(target_h, avail.height()))
         geo = self.geometry()
         x = max(avail.left(), min(geo.x(), avail.right() - w + 1))
         y = max(avail.top(), min(geo.y(), avail.bottom() - h + 1))
@@ -12016,6 +12613,14 @@ class MainWindow(QMainWindow):
             delta_h = self.height() - page.height()
             target_w += max(0, delta_w) + chrome_w
             target_h += max(0, delta_h) + chrome_h
+            # 左侧导航（含二级菜单手风琴）有完整显示的最小高度：窗口不能再矮，
+            # 否则布局会把导航项与底部快捷操作挤到重叠。
+            try:
+                nav_min_h = self.nav.minimumSizeHint().height()
+            except Exception:
+                nav_min_h = 0
+            if nav_min_h > 0:
+                target_h = max(target_h, nav_min_h + max(0, delta_h))
 
             screen = (
                 QGuiApplication.screenAt(self.geometry().center())
@@ -12024,7 +12629,7 @@ class MainWindow(QMainWindow):
             if screen is None:
                 return
             avail = screen.availableGeometry()
-            min_w, min_h = 760, 470
+            min_w, min_h = 760, 680
             w = max(min_w, min(target_w, avail.width()))
             h = max(min_h, min(target_h, avail.height()))
             # 关键：setGeometry 设的是客户区几何，屏幕可用区约束的是整个窗口
@@ -13398,6 +14003,8 @@ class MainWindow(QMainWindow):
             self._agent_watch_worker = None
         except Exception:
             pass
+        # 等待「测试连接 / 查询 ID / 读取成员」等后台请求结束
+        wait_agent_workers(10000)
 
         worker = self.table_filter_tab.worker
         if worker and worker.isRunning():

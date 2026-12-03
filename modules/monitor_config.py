@@ -248,6 +248,11 @@ class MonitorTask:
     clean_rules: List[CleanRule] = field(default_factory=list)
     # 发送提取列：只把这几列写入推送文字/图片/文件（空 = 全部列）
     extract_columns: List[str] = field(default_factory=list)
+    # 输出排序（可选）：清洗后的行先按指定列排序，再生成文字/图片/文件/智能表格。
+    # sort_order：asc=升序（旧→新），desc=降序（新→旧）；sort_column 为空=不排序。
+    sort_enabled: bool = False
+    sort_column: str = ""
+    sort_order: str = "asc"
     # 指定区域截图（仅「关闭对比」模式生效）：勾选后图片内容改为截取 sheet 指定区域
     snapshot_enabled: bool = False
     snapshot_range: str = ""  # 如 "A1:F20"；留空 = 整表已用区域
@@ -390,6 +395,13 @@ class MonitorTask:
             ],
             compare_columns=_split_list(data.get("compare_columns")),
             extract_columns=_split_list(data.get("extract_columns")),
+            sort_enabled=_b("sort_enabled", False),
+            sort_column=_s("sort_column"),
+            sort_order=(
+                _s("sort_order", "asc").lower()
+                if _s("sort_order", "asc").lower() in ("asc", "desc")
+                else "asc"
+            ),
             snapshot_enabled=_b("snapshot_enabled", False),
             snapshot_range=_s("snapshot_range"),
             snapshot_sheet=_s("snapshot_sheet"),

@@ -17,6 +17,7 @@ import shutil
 import tempfile
 import threading
 import time
+import datetime as _dt
 from datetime import datetime
 from typing import Dict, Optional
 
@@ -78,6 +79,79 @@ def _find_column(headers, name: str):
         if head.lower() == low:
             return idx
     return None
+
+
+# 排序列的日期时间/时间文本格式（按顺序尝试，覆盖常见 Excel 写法）
+_SORT_DATETIME_FORMATS = (
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y/%m/%d %H:%M",
+    "%Y/%m/%d",
+    "%Y.%m.%d %H:%M:%S",
+    "%Y.%m.%d %H:%M",
+    "%Y.%m.%d",
+    "%Y年%m月%d日 %H:%M:%S",
+    "%Y年%m月%d日 %H:%M",
+    "%Y年%m月%d日",
+    "%m-%d %H:%M:%S",
+    "%m-%d %H:%M",
+    "%m-%d",
+    "%m/%d %H:%M:%S",
+    "%m/%d %H:%M",
+    "%m/%d",
+    "%m月%d日 %H:%M:%S",
+    "%m月%d日 %H:%M",
+    "%m月%d日",
+    "%H:%M:%S",
+    "%H:%M",
+)
+
+
+def _sort_key(value):
+    """输出排序键：日期时间/时间→时间戳，数字→数值，其余→小写文本。
+
+    返回 (类型序号, 可比较值)，避免同一列混排时间与文本时比较报错。
+    """
+    if value is None:
+        return (1, "")
+    if isinstance(value, _dt.datetime):
+        return (0, value.timestamp())
+    if isinstance(value, _dt.date):
+        return (0, _dt.datetime(value.year, value.month, value.day).timestamp())
+    if isinstance(value, _dt.time):
+        return (0, value.hour * 3600 + value.minute * 60 + value.second)
+    if isinstance(value, bool):
+        return (1, str(value).lower())
+    if isinstance(value, (int, float)):
+        return (0, float(value))
+    text = str(value).strip()
+    if not text:
+        return (1, "")
+    for fmt in _SORT_DATETIME_FORMATS:
+        try:
+            return (0, _dt.datetime.strptime(text, fmt).timestamp())
+        except ValueError:
+            continue
+    try:
+        # 纯数字文本按数值比较，避免 "10" 排在 "9" 前面
+        return (0, float(text.replace(",", "")))
+    except ValueError:
+        return (1, text.lower())
+
+
+def _sort_rows(rows, headers, column: str, order: str):
+    """按指定列排序二维行；列不存在返回 None，调用方保留原顺序。"""
+    idx = _find_column(headers, column)
+    if idx is None:
+        return None
+    reverse = str(order or "asc").lower() == "desc"
+    return sorted(
+        rows,
+        key=lambda r: _sort_key(r[idx] if idx < len(r) else ""),
+        reverse=reverse,
+    )
 
 
 def _unique_column_values(headers, rows, name: str):
@@ -377,6 +451,20 @@ class MonitorWorker(QThread):
             self.emit(f"{log_prefix} 任务「{task.name}」文件「{name}」清洗后 {len(clean_rows)} 条命中条数判断（{task.limit_op} {task.limit_count}），本次不发送")
             self._advance_baseline(task, fp, headers, rows, key_columns)
             return None
+
+        # 可选排序：清洗后的行先按指定列排序，再统一生成文字/图片/文件/智能表格，
+        # 保证各出口顺序一致。时间列按日期时间比较，数字列按数值比较。
+        sort_col = (getattr(task, "sort_column", "") or "").strip()
+        if getattr(task, "sort_enabled", False) and sort_col and len(clean_rows) > 1:
+            sort_order = str(getattr(task, "sort_order", "asc") or "asc").lower()
+            sorted_rows = _sort_rows(clean_rows, headers, sort_col, sort_order)
+            if sorted_rows is None:
+                self.emit(f"{log_prefix} 任务「{task.name}」排序列「{sort_col}」不存在，本轮不排序")
+            else:
+                clean_rows = sorted_rows
+                self.emit(
+                    f"{log_prefix} 任务「{task.name}」已按「{sort_col}」"
+                    f"{'降序' if sort_order == 'desc' else '升序'}排序（{len(clean_rows)} 行）")
 
         # 推送/生成基于清洗后的行 + 指定的提取列；文字说明基于裁剪后的结果
         view_headers, view_rows = monitor_engine.extract_columns_by(

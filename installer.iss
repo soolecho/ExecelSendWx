@@ -1,11 +1,15 @@
 #define MyAppName "表格自动发送By春风予Lu"
-#define MyAppVersion "1.9.19"
+#define MyAppVersion "1.9.25"
 #define MyAppPublisher "春风予Lu"
 #define MyAppURL "https://github.com/soolecho/ExecelSendWx"
 #define MyAppExeName "表格自动发送By春风予Lu.exe"
 #define MyShortcutName "自动微信发送"
 #define MyAppSourceDir "dist_nuitka_config\main.dist"
 #define MyAppIconFile "love.ico"
+; CI 无签名证书时用 /DMySignedUninstaller=no 构建未签名安装包
+#ifndef MySignedUninstaller
+  #define MySignedUninstaller "yes"
+#endif
 
 [Setup]
 AppId={{60988979-D944-41FE-8DAC-28220E81FB69}
@@ -33,7 +37,7 @@ OutputBaseFilename=ExcelSendWx_v{#MyAppVersion}_setup
 SetupIconFile={#MyAppIconFile}
 InfoBeforeFile=installer_info.txt
 Uninstallable=yes
-SignedUninstaller=yes
+SignedUninstaller={#MySignedUninstaller}
 CreateUninstallRegKey=yes
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\love.ico

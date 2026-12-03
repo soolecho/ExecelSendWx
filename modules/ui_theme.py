@@ -131,30 +131,30 @@ def save_glass_style(style: str) -> None:
 
 
 _LIGHT_COLORS = {
-    "window": "#e9eff9",
+    "window": "#f4f6fa",
     "surface": "#ffffff",
     "card": "#ffffff",
-    "card_alt": "#f7f9fc",
-    "text": "#1f2532",
-    "muted": "#6f7a8c",
-    "border": "#dbe2ec",
-    "accent": "#2f78c4",
-    "accent_soft": "#e8f1fd",
-    "hover": "#eef4fd",
-    "nav_bg": "#f7f9fd",
-    "nav_active": "#e4effc",
+    "card_alt": "#f8fafc",
+    "text": "#20242c",
+    "muted": "#7a8495",
+    "border": "#e4e8ef",
+    "accent": "#3b7dd8",
+    "accent_soft": "#eef4fd",
+    "hover": "#f5f8fd",
+    "nav_bg": "#fafbfd",
+    "nav_active": "#dce9fb",
     "danger": "#d93025",
     "ok": "#1e8e3e",
     "warn": "#e67e22",
-    "log_bg": "#fbfcfe",
-    # 应用背景的斜向渐变末端色（给玻璃面板留出景深）
-    "bg_tint": "#dbe7f8",
-    # 玻璃拟态：半透明底色 / 高光 / 描边 / 进度条轨道
-    "glass": "rgba(255,255,255,224)",
-    "glass_strong": "rgba(255,255,255,246)",
-    "glass_sheen": "rgba(255,255,255,150)",
-    "glass_border": "rgba(122,152,196,84)",
-    "glass_track": "rgba(118,144,182,52)",
+    "log_bg": "#fcfdff",
+    # 应用背景渐变末端色（极淡，仅作层次过渡）
+    "bg_tint": "#eef2f8",
+    # 面板：近白底 + 浅灰细描边（平涂，不使用高光渐变）
+    "glass": "rgba(255,255,255,246)",
+    "glass_strong": "rgba(255,255,255,252)",
+    "glass_sheen": "rgba(255,255,255,0)",
+    "glass_border": "#e3e8f0",
+    "glass_track": "#eef1f6",
 }
 
 _DARK_COLORS = {
@@ -311,8 +311,7 @@ QWidget {{
 }}
 QMainWindow, QDialog {{ background: {c['window']}; }}
 QWidget#AppRoot {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-        stop:0 {c['window']}, stop:0.45 {c['surface']}, stop:1 {c['bg_tint']});
+    background: {c['window']};
 }}
 QScrollArea {{ background: transparent; border: none; }}
 QScrollArea#PageScroll, QScrollArea#PageScroll > QWidget > QWidget,
@@ -457,7 +456,6 @@ QLabel#StandbyTip {{
 QLabel#SectionHeader {{
     color: {c['muted']}; font-size: 11px; font-weight: bold;
     padding: 1px 0 3px 0;
-    border-bottom: 1px solid {c['border']};
 }}
 /* 语义色调标签：替代页面里写死的 #666/#888（深色主题下也能清晰可读） */
 QLabel#MutedNote {{ color: {c['muted']}; }}
@@ -469,16 +467,14 @@ QLabel#StatusErrSmall {{ color: {c['danger']}; font-size: 11px; }}
 QLabel#StatusWarn {{ color: {c['warn']}; }}
 QLabel#StatusWarnSmall {{ color: {c['warn']}; font-size: 11px; }}
 QPushButton {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 {c['glass_strong']}, stop:1 {c['card_alt']});
+    background: {c['card']};
     color: {c['text']};
-    border: 1px solid {c['glass_border']};
+    border: 1px solid {c['border']};
     border-radius: 9px;
     padding: 5px 10px;
 }}
 QPushButton:hover {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 {c['glass_strong']}, stop:1 {c['hover']});
+    background: {c['hover']};
     border-color: {c['accent']};
 }}
 QPushButton:pressed {{ background: {c['accent_soft']}; border-color: {c['accent']}; }}
@@ -507,6 +503,14 @@ QGroupBox {{
     border-radius: 10px;
     margin-top: 12px;
     padding: 10px 8px 8px 8px;
+}}
+/* 功能模块分割线：只有展开的模块才画，折叠模块不再留下空线条 */
+QWidget#PageScroll QWidget#SectionCard {{
+    background: transparent;
+    border: none;
+}}
+QWidget#PageScroll QWidget#SectionCard[section_expanded="true"] {{
+    border-bottom: 1px solid {c['border']};
 }}
 QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 4px; color: {c['muted']}; }}
 QCheckBox, QRadioButton {{ spacing: 6px; }}

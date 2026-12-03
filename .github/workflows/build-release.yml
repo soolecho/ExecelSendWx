@@ -1,0 +1,154 @@
+name: 打包发布
+
+# 触发方式：
+# 1) 推送版本标签：git tag v1.9.26 && git push origin v1.9.26（自动发布 Release）
+# 2) 手动：Actions → 打包发布 → Run workflow（可填版本号、可选直接发布）
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号，例如 1.9.26；留空则使用源码中的版本"
+        required: false
+        default: ""
+      publish:
+        description: "构建完成后直接发布 Release（不勾选只上传构建产物）"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+          cache: "pip"
+
+      - name: 安装 Python 依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: 安装 Inno Setup 6
+        run: |
+          choco install innosetup -y --no-progress
+          $candidates = @(
+            (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+            (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe"),
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "未找到 ISCC.exe" }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "ISCC: $iscc"
+
+      - name: 写入版本号
+        id: ver
+        run: |
+          $v = "${{ inputs.version }}".Trim()
+          if (-not $v -and "${{ github.ref_type }}" -eq "tag") {
+            $v = "${{ github.ref_name }}"
+          }
+          if ($v -match '^v') { $v = $v.Substring(1) }
+          if ($v) {
+            if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "版本号格式应为 x.y.z：$v" }
+            (Get-Content modules/updater.py -Raw) -replace 'APP_VERSION = "[^"]+"', "APP_VERSION = `"$v`"" |
+              Set-Content modules/updater.py -Encoding utf8NoBOM
+            (Get-Content installer.iss -Raw) -replace '#define MyAppVersion "[^"]+"', "#define MyAppVersion `"$v`"" |
+              Set-Content installer.iss -Encoding utf8NoBOM
+          } else {
+            $v = (Select-String -Path modules/updater.py -Pattern 'APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "本次构建版本：$v"
+
+      - name: 缓存 Nuitka 编译缓存
+        uses: actions/cache@v4
+        with:
+          path: nuitka_cache
+          key: nuitka-${{ runner.os }}-${{ hashFiles('main.py', 'modules/**/*.py', 'requirements.txt') }}
+          restore-keys: |
+            nuitka-${{ runner.os }}-
+
+      - name: Nuitka 打包主程序
+        env:
+          NUITKA_JOBS: "3"
+        run: python build_nuitka_now.py
+
+      - name: 导入签名证书（可选）
+        id: cert
+        env:
+          PFX_B64: ${{ secrets.CODE_SIGN_PFX_B64 }}
+          PFX_PASSWORD: ${{ secrets.CODE_SIGN_PFX_PASSWORD }}
+        run: |
+          if (-not $env:PFX_B64) {
+            Write-Host "未配置 CODE_SIGN_PFX_B64，将构建未签名安装包"
+            "thumbprint=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "code_sign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
+          $sec = ConvertTo-SecureString $env:PFX_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $sec
+          Remove-Item $pfx -Force
+          "thumbprint=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "已导入证书：$($cert.Subject)"
+
+      - name: 构建安装包（已签名）
+        if: ${{ steps.cert.outputs.thumbprint != '' }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File build_installer.ps1 -CertificateThumbprint "${{ steps.cert.outputs.thumbprint }}"
+
+      - name: 构建安装包（未签名）
+        if: ${{ steps.cert.outputs.thumbprint == '' }}
+        run: |
+          New-Item -ItemType Directory installer_output -Force | Out-Null
+          & $env:ISCC /Qp /DMySignedUninstaller=no installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC 失败，退出码 $LASTEXITCODE" }
+          $v = "${{ steps.ver.outputs.version }}"
+          $exe = "installer_output\ExcelSendWx_v${v}_setup.exe"
+          if (-not (Test-Path $exe)) { throw "未找到安装包：$exe" }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  ExcelSendWx_v${v}_setup.exe" |
+            Set-Content installer_output\SHA256SUMS.txt -Encoding ascii
+          Write-Host "SHA256：$hash"
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ExcelSendWx-v${{ steps.ver.outputs.version }}
+          path: |
+            installer_output/ExcelSendWx_v*_setup.exe
+            installer_output/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: 发布 Release
+        if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $tag = "v$v"
+          $exe = "installer_output\ExcelSendWx_v${v}_setup.exe"
+          gh release create $tag $exe "installer_output\SHA256SUMS.txt" `
+            --repo "${{ github.repository }}" `
+            --title $tag `
+            --generate-notes `
+            --latest
