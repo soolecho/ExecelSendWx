@@ -24,6 +24,7 @@ import os
 import re
 import tempfile
 import time
+import warnings
 
 logger = logging.getLogger(__name__)
 
@@ -627,12 +628,26 @@ def _cell_value(ws, row, col):
     return getattr(ws.cell(row=row, column=col), "value", None)
 
 
-def _range_values(ws, rng):
-    values = []
+def _cells_in_range(ws, rng):
+    """遍历区域内实际存在的单元格。
+
+    优先走 ws._cells，避免条件格式引用整列时逐格扫描上百万个空单元格。
+    """
+    cells = getattr(ws, "_cells", None)
+    if cells is not None:
+        for (row, col), cell in cells.items():
+            if (rng.min_row <= row <= rng.max_row
+                    and rng.min_col <= col <= rng.max_col):
+                yield row, col, cell
+        return
     for row in range(rng.min_row, rng.max_row + 1):
         for col in range(rng.min_col, rng.max_col + 1):
-            values.append(_cell_value(ws, row, col))
-    return values
+            yield row, col, ws.cell(row=row, column=col)
+
+
+def _range_values(ws, rng):
+    return [getattr(cell, "value", None)
+            for _row, _col, cell in _cells_in_range(ws, rng)]
 
 
 def _interp_color(stops, value):
@@ -657,8 +672,12 @@ def _interp_color(stops, value):
     return stops[-1][1]
 
 
-def _color_scale_cells(ws, ranges, rule, theme):
-    """色阶规则 → {(row, col): 'RRGGBB'}（按区域内最大/最小值插值）。"""
+def _color_scale_cells(ws, ranges, rule, theme, bounds=None):
+    """色阶规则 → {(row, col): 'RRGGBB'}（按区域内最大/最小值插值）。
+
+    bounds 为可见区域 (min_row, max_row, min_col, max_col)，只返回可见单元格，
+    但最大/最小值仍按整个规则区域计算。
+    """
     scale = getattr(rule, "colorScale", None)
     if scale is None:
         return {}
@@ -669,12 +688,16 @@ def _color_scale_cells(ws, ranges, rule, theme):
 
     pairs, numbers = [], []
     for rng in ranges:
-        for row in range(rng.min_row, rng.max_row + 1):
-            for col in range(rng.min_col, rng.max_col + 1):
-                num = _to_number(_cell_value(ws, row, col))
-                if num is not None:
-                    pairs.append(((row, col), num))
-                    numbers.append(num)
+        for row, col, cell in _cells_in_range(ws, rng):
+            num = _to_number(getattr(cell, "value", None))
+            if num is None:
+                continue
+            numbers.append(num)
+            if bounds is None or (
+                bounds[0] <= row <= bounds[1]
+                and bounds[2] <= col <= bounds[3]
+            ):
+                pairs.append(((row, col), num))
     if not numbers:
         return {}
 
@@ -777,8 +800,12 @@ def _rule_matches(rule, rtype, value, stats):
     return False
 
 
-def _conditional_style_map(ws, theme):
-    """解析工作表条件格式 → {(row, col): {fill/font/bold}}。"""
+def _conditional_style_map(ws, theme, bounds=None):
+    """解析工作表条件格式 → {(row, col): {fill/font/bold}}。
+
+    bounds 为可见区域 (min_row, max_row, min_col, max_col)，只对可见单元格求值，
+    避免整列规则在上百万行上逐个判断。
+    """
     result = {}
     try:
         conds = list(ws.conditional_formatting)
@@ -799,7 +826,8 @@ def _conditional_style_map(ws, theme):
             rtype = (rule.type or "").lower()
             ranges = list(cf.sqref.ranges)
             if rtype == "colorscale":
-                for cell, rgb in _color_scale_cells(ws, ranges, rule, theme).items():
+                for cell, rgb in _color_scale_cells(
+                        ws, ranges, rule, theme, bounds).items():
                     if rgb:
                         _merge_style(result, cell, {"fill": rgb})
                 continue
@@ -808,8 +836,18 @@ def _conditional_style_map(ws, theme):
                 continue
             for rng in ranges:
                 stats = _range_values(ws, rng)
-                for row in range(rng.min_row, rng.max_row + 1):
-                    for col in range(rng.min_col, rng.max_col + 1):
+                if bounds is None:
+                    ar0, ar1 = rng.min_row, rng.max_row
+                    ac0, ac1 = rng.min_col, rng.max_col
+                else:
+                    ar0 = max(rng.min_row, bounds[0])
+                    ar1 = min(rng.max_row, bounds[1])
+                    ac0 = max(rng.min_col, bounds[2])
+                    ac1 = min(rng.max_col, bounds[3])
+                if ar0 > ar1 or ac0 > ac1:
+                    continue
+                for row in range(ar0, ar1 + 1):
+                    for col in range(ac0, ac1 + 1):
                         value = _cell_value(ws, row, col)
                         if value is None:
                             continue
@@ -842,6 +880,62 @@ def _used_bounds(ws):
     return min_r, max_r + 1, min_c, max_c + 1
 
 
+def _load_sheet_workbook(file_path, sheet_name):
+    """只解析目标工作表，返回 (workbook, worksheet)。
+
+    大工作簿（如 6 万行 × 多 sheet）完整加载需要一两分钟；截图只需要一张表，
+    这里复用 openpyxl 的读取流程，仅对目标 sheet 执行 WorksheetReader，
+    列宽/行高/合并/条件格式/样式与完整加载一致。
+    """
+    from openpyxl.reader.excel import ExcelReader, apply_stylesheet
+    from openpyxl.worksheet._reader import WorksheetReader
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        reader = ExcelReader(file_path, read_only=False, keep_vba=False,
+                             data_only=True, keep_links=False)
+        reader.read_manifest()
+        reader.read_strings()
+        reader.read_workbook()
+        reader.read_properties()
+        reader.read_custom()
+        reader.read_theme()
+        apply_stylesheet(reader.archive, reader.wb)
+
+        sheets = list(reader.parser.find_sheets())
+        chosen = None
+        if sheet_name:
+            for sheet, rel in sheets:
+                if (sheet.name == sheet_name
+                        and rel.target in reader.valid_files):
+                    chosen = (sheet, rel)
+                    break
+        if chosen is None:
+            for sheet, rel in sheets:
+                if ("chartsheet" not in rel.Type
+                        and rel.target in reader.valid_files):
+                    chosen = (sheet, rel)
+                    break
+        if chosen is None:
+            raise ValueError("工作簿中没有可读取的工作表")
+
+        sheet, rel = chosen
+        fh = reader.archive.open(rel.target)
+        try:
+            ws = reader.wb.create_sheet(sheet.name)
+            WorksheetReader(ws, fh, reader.shared_strings,
+                            reader.data_only, reader.rich_text).bind_all()
+        finally:
+            fh.close()
+        ws.sheet_state = sheet.state
+        try:
+            reader.parser.assign_names()
+        except Exception:
+            pass
+        reader.archive.close()
+    return reader.wb, ws
+
+
 def render_region_image(file_path, sheet_name="", spec="", out_png="",
                         log_fn=None):
     """把工作簿 sheet 的指定区域按原始样式渲染成 PNG。
@@ -866,20 +960,27 @@ def render_region_image(file_path, sheet_name="", spec="", out_png="",
         return None
 
     t0 = time.time()
+    want_sheet = (sheet_name or "").strip()
+    wb = None
+    ws = None
     try:
-        wb = load_workbook(file_path, data_only=True)
-    except Exception as exc:
-        log(f"区域截图打开工作簿失败: {exc}")
-        return None
-
-    try:
-        want_sheet = (sheet_name or "").strip()
+        wb, ws = _load_sheet_workbook(file_path, want_sheet)
+    except Exception:
+        logger.debug("按单表加载失败，回退完整加载", exc_info=True)
+    if wb is None or ws is None:
+        try:
+            wb = load_workbook(file_path, data_only=True)
+        except Exception as exc:
+            log(f"区域截图打开工作簿失败: {exc}")
+            return None
         if want_sheet and want_sheet in wb.sheetnames:
             ws = wb[want_sheet]
         else:
-            if want_sheet:
-                log(f"⚠ 工作表「{want_sheet}」不存在，区域截图改用「{wb.sheetnames[0]}」")
             ws = wb.worksheets[0]
+
+    try:
+        if want_sheet and ws.title != want_sheet:
+            log(f"⚠ 工作表「{want_sheet}」不存在，区域截图改用「{ws.title}」")
 
         region = parse_region(spec)
         if region:
@@ -909,8 +1010,9 @@ def render_region_image(file_path, sheet_name="", spec="", out_png="",
 
 
 def _draw(ws, theme, r0, r1, c0, c1, out_png, log, get_column_letter, t0):
-    from PyQt6.QtCore import QPointF, QRectF, Qt
-    from PyQt6.QtGui import (QColor, QFont, QImage, QPainter, QPen)
+    from PyQt6.QtCore import QPointF, QRect, QRectF, Qt
+    from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QImage, QPainter,
+                             QPen)
 
     # ---------- 列宽 / 行高（隐藏行列跳过，与 Excel 截图一致） ----------
     col_dims = {}
@@ -940,14 +1042,6 @@ def _draw(ws, theme, r0, r1, c0, c1, out_png, log, get_column_letter, t0):
     if not rows:
         return None
 
-    col_x, total_w = {}, 0
-    for c, w in cols:
-        col_x[c] = total_w
-        total_w += w
-    row_y, total_h = {}, 0
-    for r, h in rows:
-        row_y[r] = total_h
-        total_h += h
     col_w = dict(cols)
     row_h = dict(rows)
 
@@ -962,6 +1056,123 @@ def _draw(ws, theme, r0, r1, c0, c1, out_png, log, get_column_letter, t0):
             for cc in range(mc0, mc1 + 1):
                 owner[(rr, cc)] = (mr0, mc0)
         span[(mr0, mc0)] = (mr1, mc1)
+
+    # 条件格式样式先算好：自适应字号/加粗时要用到，绘制阶段复用
+    cond_styles = _conditional_style_map(
+        ws, theme, (rows[0][0], rows[-1][0], cols[0][0], cols[-1][0]))
+
+    # ---------- 自适应列宽 / 行高（保证文字完整显示） ----------
+    _PAD = 6
+
+    def _text_of(cell):
+        return format_excel_value(
+            getattr(cell, "value", None),
+            str(getattr(cell, "number_format", "") or ""))
+
+    def _font_of(cell, cond):
+        fobj = getattr(cell, "font", None)
+        size_pt = getattr(fobj, "size", None) or 11
+        font = QFont()
+        font.setFamilies([
+            getattr(fobj, "name", None) or "Microsoft YaHei",
+            "Microsoft YaHei", "SimSun", "Segoe UI", "Calibri",
+        ])
+        font.setPixelSize(max(6, int(round(float(size_pt) * _PX_PER_POINT))))
+        font.setBold(bool(getattr(fobj, "bold", False))
+                     or bool(cond.get("bold")))
+        font.setItalic(bool(getattr(fobj, "italic", False)))
+        return font
+
+    def _span_cols(r, c):
+        _max_r, max_c = span.get((r, c), (r, c))
+        return [cc for cc in range(c, max_c + 1) if cc in col_w]
+
+    def _span_rows(r, c):
+        max_r, _max_c = span.get((r, c), (r, c))
+        return [rr for rr in range(r, max_r + 1) if rr in row_h]
+
+    # 1) 不换行的文字：放不下且无法向右溢出时，适当加宽所在列
+    for r, _h in rows:
+        for c, _w in cols:
+            anch = owner.get((r, c))
+            if anch and anch != (r, c):
+                continue
+            cell = ws.cell(row=r, column=c)
+            text = _text_of(cell)
+            if not text:
+                continue
+            align = getattr(cell, "alignment", None)
+            if bool(getattr(align, "wrap_text", False)):
+                continue
+            target_cols = _span_cols(r, c)
+            have_w = sum(col_w[cc] for cc in target_cols)
+            cond = cond_styles.get((r, c)) or {}
+            need_w = QFontMetrics(_font_of(cell, cond)).horizontalAdvance(text) + _PAD
+            if need_w <= have_w:
+                continue
+
+            horizontal = (getattr(align, "horizontal", None) or "general")
+            raw_value = getattr(cell, "value", None)
+            is_num = isinstance(raw_value, (int, float)) and not isinstance(
+                raw_value, bool)
+            left_like = horizontal in ("left", "justify") or (
+                horizontal == "general" and not is_num)
+            if left_like:
+                # 与绘制逻辑一致：右侧连续空单元格可溢出，不需要加宽
+                cursor = target_cols[-1]
+                can_overflow = True
+                while cursor + 1 in col_w:
+                    nxt_value = getattr(
+                        ws.cell(row=r, column=cursor + 1), "value", None)
+                    if (nxt_value not in (None, "")
+                            and str(nxt_value).strip()):
+                        can_overflow = False
+                        break
+                    cursor += 1
+                if can_overflow:
+                    continue
+
+            share = (need_w - have_w) / float(max(1, len(target_cols)))
+            for cc in target_cols:
+                col_w[cc] = min(260, col_w[cc] + share)
+
+    # 2) 换行文字：按最终列宽计算所需行高，避免多行标题被裁掉
+    for r, _h in rows:
+        for c, _w in cols:
+            anch = owner.get((r, c))
+            if anch and anch != (r, c):
+                continue
+            cell = ws.cell(row=r, column=c)
+            text = _text_of(cell)
+            if not text:
+                continue
+            align = getattr(cell, "alignment", None)
+            if not bool(getattr(align, "wrap_text", False)):
+                continue
+            target_cols = _span_cols(r, c)
+            width = max(1, sum(col_w[cc] for cc in target_cols) - _PAD)
+            cond = cond_styles.get((r, c)) or {}
+            need_h = QFontMetrics(_font_of(cell, cond)).boundingRect(
+                QRect(0, 0, width, 100000),
+                Qt.TextFlag.TextWordWrap, text).height() + 2
+            target_rows = _span_rows(r, c)
+            have_h = sum(row_h[rr] for rr in target_rows)
+            if need_h > have_h:
+                share = (need_h - have_h) / float(max(1, len(target_rows)))
+                for rr in target_rows:
+                    row_h[rr] = min(240, row_h[rr] + share)
+
+    cols = [(c, col_w[c]) for c, _w in cols]
+    rows = [(r, row_h[r]) for r, _h in rows]
+
+    col_x, total_w = {}, 0
+    for c, w in cols:
+        col_x[c] = total_w
+        total_w += w
+    row_y, total_h = {}, 0
+    for r, h in rows:
+        row_y[r] = total_h
+        total_h += h
 
     def _cell_rect(r, c):
         """普通单元格矩形（不在区域内返回 None）。"""
@@ -1005,7 +1216,6 @@ def _draw(ws, theme, r0, r1, c0, c1, out_png, log, get_column_letter, t0):
         p.scale(scale, scale)
 
         # ---------- 1) 底色（单元格直接填充 + 条件格式底色） ----------
-        cond_styles = _conditional_style_map(ws, theme)
         for r, _h in rows:
             for c, _w in cols:
                 anch = owner.get((r, c))
