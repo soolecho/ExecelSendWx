@@ -110,14 +110,16 @@ jobs:
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
           $sec = ConvertTo-SecureString $env:PFX_PASSWORD -AsPlainText -Force
           $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $sec
+          $cer = Join-Path $env:RUNNER_TEMP "code_sign.cer"
+          Export-Certificate -Cert $cert -FilePath $cer | Out-Null
           Remove-Item $pfx -Force
-          # 自签名证书：加入当前用户的受信任根与发布者，避免 CI 上签名时报“根证书不受信任”
-          foreach ($storeName in @("Root", "TrustedPublisher")) {
-            $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName, "CurrentUser")
-            $store.Open("ReadWrite")
-            $store.Add($cert)
-            $store.Close()
-          }
+          # 自签名证书：静默加入受信任根/发布者。不能直接用 X509Store.Add，
+          # 无界面环境会弹 Windows 安全确认框并卡住任务。
+          certutil -user -addstore -f Root $cer | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "证书加入受信任根失败" }
+          certutil -user -addstore -f TrustedPublisher $cer | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "证书加入受信任发布者失败" }
+          Remove-Item $cer -Force
           "thumbprint=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "已导入证书：$($cert.Subject)"
 
