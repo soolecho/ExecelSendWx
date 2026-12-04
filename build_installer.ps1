@@ -48,9 +48,21 @@ Write-Tee ("Signer: {0} Thumbprint={1}" -f $certificate.Subject, $certificate.Th
 
 function Set-CodeSignature {
     param([Parameter(Mandatory=$true)][string]$FilePath)
-    $result = Set-AuthenticodeSignature -LiteralPath $FilePath -Certificate $certificate -HashAlgorithm SHA256 -IncludeChain All -TimestampServer $TimestampServer
-    if ($result.Status -ne "Valid") { throw "Signing failed: $FilePath ; $($result.StatusMessage)" }
-    Write-Tee ("Signed: {0}" -f [IO.Path]::GetFileName($FilePath))
+    Set-AuthenticodeSignature -LiteralPath $FilePath -Certificate $certificate -HashAlgorithm SHA256 -IncludeChain All -TimestampServer $TimestampServer | Out-Null
+    $check = Get-AuthenticodeSignature -LiteralPath $FilePath
+    $signerOk = $check.SignerCertificate -and (
+        $check.SignerCertificate.Thumbprint -eq $certificate.Thumbprint)
+    if ($check.Status -eq "Valid") {
+        Write-Tee ("Signed: {0}" -f [IO.Path]::GetFileName($FilePath))
+        return
+    }
+    # CI 运行器无法把自签名证书加入受信任根（需要 UI 确认），
+    # 签名已成功写入，只是链校验提示根证书不受信任，属预期状态。
+    if ($signerOk -and $check.Status -eq "UnknownError") {
+        Write-Tee ("Signed (untrusted root): {0}" -f [IO.Path]::GetFileName($FilePath))
+        return
+    }
+    throw "Signing failed: $FilePath ; $($check.Status) ; $($check.StatusMessage)"
 }
 
 function Invoke-InnoCompiler {
@@ -135,6 +147,9 @@ Export-Certificate -Cert $certificate -FilePath $publicCert -Type CERT -Force | 
 
 $hash = Get-FileHash $installer.FullName -Algorithm SHA256
 $sig = Get-AuthenticodeSignature $installer.FullName
+$sigOk = $sig.SignerCertificate -and (
+    $sig.SignerCertificate.Thumbprint -eq $certificate.Thumbprint)
+if (-not $sigOk) { throw "Installer signature missing: $($sig.Status)" }
 
 # 生成 GitHub Release 校验清单（供客户端自动更新时校验 SHA256）。
 # 注意：文件名必须与 GitHub 发布资产名（ASCII）一致，哈希取签名后的最终安装包。
