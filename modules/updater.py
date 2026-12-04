@@ -29,7 +29,8 @@ import urllib.request
 from datetime import datetime
 from typing import Callable, Optional
 
-from PyQt6.QtCore import QThread, pyqtSignal, Qt
+from PyQt6.QtCore import QThread, pyqtSignal, Qt, QUrl
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QProgressBar, QTextEdit, QApplication, QComboBox,
@@ -674,6 +675,14 @@ class UpdateDialog(QDialog):
         notes.setFixedHeight(220)
         layout.addWidget(notes)
 
+        # 更新说明可能被截断或只有自动生成的对比链接，提供发布页入口查看完整内容
+        link_row = QHBoxLayout()
+        self.details_btn = QPushButton("查看完整更新说明")
+        self.details_btn.clicked.connect(self._open_release_page)
+        link_row.addWidget(self.details_btn)
+        link_row.addStretch(1)
+        layout.addLayout(link_row)
+
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
@@ -723,6 +732,13 @@ class UpdateDialog(QDialog):
         btn_row.addWidget(self.update_btn)
 
         layout.addLayout(btn_row)
+
+    def _open_release_page(self):
+        """打开 GitHub 发布页，查看完整更新说明。"""
+        url = (self.info.release_url or "").strip()
+        if not url:
+            url = f"https://github.com/{REPO}/releases/tag/v{self.info.version}"
+        QDesktopServices.openUrl(QUrl(url))
 
     def _set_controls_enabled(self, enabled: bool):
         self.update_btn.setEnabled(enabled)

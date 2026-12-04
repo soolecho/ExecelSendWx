@@ -153,8 +153,21 @@ jobs:
           $v = "${{ steps.ver.outputs.version }}"
           $tag = "v$v"
           $exe = "installer_output\ExcelSendWx_v${v}_setup.exe"
+          # 用版本间提交生成可读的更新内容，避免 Release 只有自动对比链接
+          $prev = git tag --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1
+          $lines = @()
+          if ($prev) {
+            $lines = @(git log "$prev..HEAD" --no-merges --pretty=format:"- %s")
+          }
+          if ($lines.Count -eq 0) { $lines = @("- 版本更新与问题修复") }
+          $notes = "## 更新内容`n`n" + ($lines -join "`n")
+          if ($prev) {
+            $notes += "`n`n**完整对比**：https://github.com/${{ github.repository }}/compare/$prev...$tag"
+          }
+          $notes += "`n`n> 安装包 SHA256 见 SHA256SUMS.txt；如遇 Windows 安全提示，请核对签名者「春风予Lu」。"
+          $notes | Out-File -FilePath release_notes.md -Encoding utf8
           gh release create $tag $exe "installer_output\SHA256SUMS.txt" `
             --repo "${{ github.repository }}" `
             --title $tag `
-            --generate-notes `
+            --notes-file release_notes.md `
             --latest
