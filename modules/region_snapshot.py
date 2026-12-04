@@ -176,10 +176,13 @@ def _strip_noise(section):
             out.append(section[i + 1])
             i += 2
             continue
-        if ch == "_" and i + 1 < n:
-            # Excel 用 _x 预留字符宽度；近似为一个半角空格
-            out.append(" ")
-            i += 2
+        if ch == "_":
+            # Excel 用 _x 预留字符宽度；末尾孤立的 _ 没有可见字符，直接忽略
+            if i + 1 < n:
+                out.append(" ")
+                i += 2
+            else:
+                i += 1
             continue
         if ch == "*" and i + 1 < n:
             i += 2
