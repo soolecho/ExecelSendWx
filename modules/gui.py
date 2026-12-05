@@ -118,6 +118,27 @@ APP_TITLE = "表格自动发送By春风予Lu"
 INSTANCE_LOCK_NAME = "ExcelSendWx.lock"
 # 无边框主窗口的背板圆角半径（与内部卡片 14px 圆角视觉一致，略大更自然）
 WINDOW_CORNER_RADIUS = 16
+# AirScript 公式下拉函数：目标表最后一行公式复制到新增行（相对引用自动调整）。
+_AIRSCRIPT_FILL_SNIPPET = """// 放入 AirScript 脚本，并在入口按 function 分发处增加：
+// if (fn === 'copyFillDown') return copyFillDown(argv);
+function copyFillDown(params) {
+  const name = params.thisSheetName || "";
+  const sheet = name ? Application.Sheets.Item(name) : Application.ActiveSheet;
+  const fromRow = Number(params.fromRow || 0);
+  const count = Number(params.count || 0);
+  const cols = params.columns || [];
+  if (!fromRow || count <= 0 || !cols.length) {
+    return { success: false, error: "copyFillDown 参数不完整" };
+  }
+  for (let i = 0; i < cols.length; i++) {
+    const col = String(cols[i]);
+    const src = sheet.Range(col + fromRow);
+    const dst = sheet.Range(col + (fromRow + 1) + ":" + col + (fromRow + count));
+    src.Copy(dst);
+  }
+  return { success: true };
+}
+"""
 # 与 installer.iss 的 Run 键值名一致，确保安装器勾选和托盘菜单勾选操作同一注册表项
 _AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _AUTOSTART_REG_NAME = "ExcelSendWx"
@@ -8651,6 +8672,57 @@ class MonitorTab(QWidget):
         row_col.addStretch(1)
         adl.addLayout(row_col)
 
+        # 列映射写入：逐列指定「目标列 ← 来源列」，未配置的列不触碰
+        self.airsync_mapping_check = QCheckBox("列映射写入（按目标列指定来源列）")
+        self.airsync_mapping_check.setToolTip(
+            "勾选后按下方映射逐列写入，不再使用起始列/列数。\n"
+            "目标列支持 A、B、1、2 或目标表表头名称；来源列可选原始数据表任意列。")
+        adl.addWidget(self.airsync_mapping_check)
+        self.airsync_mapping_table = QTableWidget(0, 2)
+        self.airsync_mapping_table.setHorizontalHeaderLabels(["目标列", "来源列"])
+        self.airsync_mapping_table.verticalHeader().setVisible(False)
+        self.airsync_mapping_table.setMinimumHeight(96)
+        self.airsync_mapping_table.setMaximumHeight(150)
+        _mh = self.airsync_mapping_table.horizontalHeader()
+        _mh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        _mh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        adl.addWidget(self.airsync_mapping_table)
+        map_btns = QHBoxLayout()
+        self.airsync_map_add_btn = QPushButton("添加映射")
+        self.airsync_map_del_btn = QPushButton("删除选中")
+        map_btns.addWidget(self.airsync_map_add_btn)
+        map_btns.addWidget(self.airsync_map_del_btn)
+        map_btns.addStretch(1)
+        adl.addLayout(map_btns)
+
+        # 公式下拉：把目标表最后一条已有数据行的公式/内容复制到本次新增行
+        self.airsync_fill_check = QCheckBox("公式下拉填充（复制上一行公式到新增行）")
+        self.airsync_fill_check.setToolTip(
+            "勾选后，把目标表最后一行的公式向下填充到本次新增的每一行，\n"
+            "相对引用由 WPS 自动调整；需要在 AirScript 脚本中新增 copyFillDown 函数。")
+        adl.addWidget(self.airsync_fill_check)
+        self.airsync_fill_table = QTableWidget(0, 1)
+        self.airsync_fill_table.setHorizontalHeaderLabels(["目标列"])
+        self.airsync_fill_table.verticalHeader().setVisible(False)
+        self.airsync_fill_table.setMinimumHeight(76)
+        self.airsync_fill_table.setMaximumHeight(120)
+        self.airsync_fill_table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch)
+        adl.addWidget(self.airsync_fill_table)
+        fill_btns = QHBoxLayout()
+        self.airsync_fill_add_btn = QPushButton("添加下拉列")
+        self.airsync_fill_del_btn = QPushButton("删除选中")
+        self.airsync_script_btn = QPushButton("复制 AirScript 下拉函数")
+        self.airsync_script_btn.setToolTip(
+            "复制 copyFillDown 函数到剪贴板，粘贴到 WPS AirScript 脚本并在入口分发。")
+        fill_btns.addWidget(self.airsync_fill_add_btn)
+        fill_btns.addWidget(self.airsync_fill_del_btn)
+        fill_btns.addWidget(self.airsync_script_btn)
+        fill_btns.addStretch(1)
+        adl.addLayout(fill_btns)
+        self._on_airsync_mapping_toggled(False)
+        self._on_airsync_fill_toggled(False)
+
         self.airsync_hint = QLabel("写入列 = 清洗后提取列；去首行标题，从末尾非空行往下追加。")
         self.airsync_hint.setWordWrap(True)
         ui_theme.apply_tone(self.airsync_hint, "muted")
@@ -9039,6 +9111,19 @@ class MonitorTab(QWidget):
         self.airsync_sheet_edit.textChanged.connect(mark)
         self.airsync_start_col_spin.valueChanged.connect(mark)
         self.airsync_col_count_spin.valueChanged.connect(mark)
+        self.airsync_mapping_check.stateChanged.connect(mark)
+        self.airsync_mapping_check.toggled.connect(self._on_airsync_mapping_toggled)
+        self.airsync_fill_check.stateChanged.connect(mark)
+        self.airsync_fill_check.toggled.connect(self._on_airsync_fill_toggled)
+        self.airsync_mapping_table.itemChanged.connect(lambda *a: mark())
+        self.airsync_fill_table.itemChanged.connect(lambda *a: mark())
+        self.airsync_map_add_btn.clicked.connect(
+            lambda: (self._airsync_add_mapping_row(), mark()))
+        self.airsync_map_del_btn.clicked.connect(self._airsync_del_mapping_rows)
+        self.airsync_fill_add_btn.clicked.connect(
+            lambda: (self._airsync_add_fill_row(), mark()))
+        self.airsync_fill_del_btn.clicked.connect(self._airsync_del_fill_rows)
+        self.airsync_script_btn.clicked.connect(self._copy_airsync_fill_script)
         self.wx_enabled_check.stateChanged.connect(mark)
         self.wxwork_check.stateChanged.connect(mark)
         self.wxwork_webhook_edit.textChanged.connect(mark)
@@ -9351,6 +9436,7 @@ class MonitorTab(QWidget):
                 if hs and hs not in sort_seen:
                     self.monitor_sort_column_combo.addItem(hs)
                     sort_seen.add(hs)
+            self._refresh_airsync_source_choices()
             self.filter_column_loaded = True
             if self._sheet_combo_value(self.sheet_combo):
                 self.log(f"已读取 {os.path.basename(file_path)} 的表头 {len(headers)} 列")
@@ -9454,6 +9540,110 @@ class MonitorTab(QWidget):
                 headers.append(h)
         return headers
 
+    # -------------------- AirScript 列映射 / 公式下拉 --------------------
+    def _airsync_source_combo(self, current: str = "") -> QComboBox:
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.addItem("")
+        for h in self._current_headers():
+            combo.addItem(h)
+        combo.setCurrentText(str(current or ""))
+        combo.currentTextChanged.connect(self._mark_form_dirty)
+        return combo
+
+    def _airsync_add_mapping_row(self, target: str = "", source: str = ""):
+        row = self.airsync_mapping_table.rowCount()
+        self.airsync_mapping_table.insertRow(row)
+        self.airsync_mapping_table.setItem(row, 0, QTableWidgetItem(str(target or "")))
+        self.airsync_mapping_table.setCellWidget(row, 1, self._airsync_source_combo(source))
+
+    def _airsync_del_mapping_rows(self):
+        rows = sorted(
+            {i.row() for i in self.airsync_mapping_table.selectedIndexes()},
+            reverse=True)
+        for r in rows:
+            self.airsync_mapping_table.removeRow(r)
+        self._mark_form_dirty()
+
+    def _airsync_add_fill_row(self, target: str = ""):
+        row = self.airsync_fill_table.rowCount()
+        self.airsync_fill_table.insertRow(row)
+        self.airsync_fill_table.setItem(row, 0, QTableWidgetItem(str(target or "")))
+
+    def _airsync_del_fill_rows(self):
+        rows = sorted(
+            {i.row() for i in self.airsync_fill_table.selectedIndexes()},
+            reverse=True)
+        for r in rows:
+            self.airsync_fill_table.removeRow(r)
+        self._mark_form_dirty()
+
+    def _refresh_airsync_source_choices(self):
+        """表头读取后刷新映射表来源列下拉（保留用户已填内容）。"""
+        headers = self._current_headers()
+        for r in range(self.airsync_mapping_table.rowCount()):
+            combo = self.airsync_mapping_table.cellWidget(r, 1)
+            if not isinstance(combo, QComboBox):
+                continue
+            current = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("")
+            for h in headers:
+                combo.addItem(h)
+            combo.setCurrentText(current)
+            combo.blockSignals(False)
+
+    def _collect_airsync_mappings(self) -> List[dict]:
+        result = []
+        for r in range(self.airsync_mapping_table.rowCount()):
+            item = self.airsync_mapping_table.item(r, 0)
+            target = (item.text() if item else "").strip()
+            combo = self.airsync_mapping_table.cellWidget(r, 1)
+            source = combo.currentText().strip() if isinstance(combo, QComboBox) else ""
+            if target and source:
+                result.append({"target": target, "source": source})
+        return result
+
+    def _collect_airsync_fill_columns(self) -> List[str]:
+        result = []
+        for r in range(self.airsync_fill_table.rowCount()):
+            item = self.airsync_fill_table.item(r, 0)
+            target = (item.text() if item else "").strip()
+            if target:
+                result.append(target)
+        return result
+
+    def _populate_airsync_mapping_table(self, mappings):
+        self.airsync_mapping_table.setRowCount(0)
+        for m in (mappings or []):
+            self._airsync_add_mapping_row(
+                str(m.get("target") or ""), str(m.get("source") or ""))
+
+    def _populate_airsync_fill_table(self, columns):
+        self.airsync_fill_table.setRowCount(0)
+        for col in (columns or []):
+            self._airsync_add_fill_row(str(col))
+
+    def _on_airsync_mapping_toggled(self, on: bool):
+        self.airsync_mapping_table.setEnabled(on)
+        self.airsync_map_add_btn.setEnabled(on)
+        self.airsync_map_del_btn.setEnabled(on)
+
+    def _on_airsync_fill_toggled(self, on: bool):
+        self.airsync_fill_table.setEnabled(on)
+        self.airsync_fill_add_btn.setEnabled(on)
+        self.airsync_fill_del_btn.setEnabled(on)
+        self.airsync_script_btn.setEnabled(on)
+
+    def _copy_airsync_fill_script(self):
+        QApplication.clipboard().setText(_AIRSCRIPT_FILL_SNIPPET)
+        QMessageBox.information(
+            self, "已复制",
+            "copyFillDown 函数已复制到剪贴板。\n"
+            "请粘贴到 WPS AirScript 脚本，并在入口按 function 分发处加入：\n"
+            "if (fn === 'copyFillDown') return copyFillDown(argv);")
+
     def _build_clean_rules(self, cols) -> List:
         from modules.monitor_config import CleanRule
 
@@ -9546,6 +9736,14 @@ class MonitorTab(QWidget):
             self.airsync_sheet_edit.setText(task.airsync_sheet)
             self.airsync_start_col_spin.setValue(task.airsync_start_col)
             self.airsync_col_count_spin.setValue(task.airsync_col_count)
+            self.airsync_mapping_check.setChecked(
+                bool(getattr(task, "airsync_mapping_enabled", False)))
+            self._populate_airsync_mapping_table(
+                getattr(task, "airsync_mappings", []) or [])
+            self.airsync_fill_check.setChecked(
+                bool(getattr(task, "airsync_fill_enabled", False)))
+            self._populate_airsync_fill_table(
+                getattr(task, "airsync_fill_columns", []) or [])
             self.airsync_detail.setVisible(task.airsync_enabled)
             self.wx_enabled_check.setChecked(getattr(task, "wx_enabled", True))
             self.wxwork_check.setChecked(task.wxwork_enabled)
@@ -9664,6 +9862,27 @@ class MonitorTab(QWidget):
         task.airsync_sheet = self.airsync_sheet_edit.text().strip()
         task.airsync_start_col = self.airsync_start_col_spin.value()
         task.airsync_col_count = self.airsync_col_count_spin.value()
+        task.airsync_mapping_enabled = self.airsync_mapping_check.isChecked()
+        task.airsync_mappings = self._collect_airsync_mappings()
+        task.airsync_fill_enabled = self.airsync_fill_check.isChecked()
+        task.airsync_fill_columns = self._collect_airsync_fill_columns()
+        if task.airsync_mapping_enabled:
+            targets = [m["target"].upper() for m in task.airsync_mappings]
+            dup = sorted({t for t in targets if targets.count(t) > 1})
+            if dup:
+                raise ValueError(f"列映射目标列重复：{', '.join(dup)}")
+        if task.airsync_fill_enabled:
+            fills = [c.upper() for c in task.airsync_fill_columns]
+            dup = sorted({t for t in fills if fills.count(t) > 1})
+            if dup:
+                raise ValueError(f"公式下拉目标列重复：{', '.join(dup)}")
+        if task.airsync_mapping_enabled and task.airsync_fill_enabled:
+            overlap = sorted(
+                {m["target"].upper() for m in task.airsync_mappings}
+                & {c.upper() for c in task.airsync_fill_columns})
+            if overlap:
+                raise ValueError(
+                    f"目标列同时配置了映射和公式下拉：{', '.join(overlap)}")
         task.wx_enabled = self.wx_enabled_check.isChecked()
         task.wxwork_enabled = self.wxwork_check.isChecked()
         task.wxwork_webhook = self.wxwork_webhook_edit.text().strip()
@@ -9817,6 +10036,10 @@ class MonitorTab(QWidget):
             self.airsync_sheet_edit.clear()
             self.airsync_start_col_spin.setValue(1)
             self.airsync_col_count_spin.setValue(0)
+            self.airsync_mapping_check.setChecked(False)
+            self._populate_airsync_mapping_table([])
+            self.airsync_fill_check.setChecked(False)
+            self._populate_airsync_fill_table([])
             self.airsync_detail.setVisible(False)
             self.wx_enabled_check.setChecked(True)
             self.wxwork_check.setChecked(False)

@@ -683,3 +683,227 @@ def airsync_append(
             return False, f"脚本未确认写入成功: {result3}"
         return True, f"追加 {len(data_rows)} 行到 {address}（旧脚本，无格式跟随）"
     return True, f"追加 {len(data_rows)} 行到 {address}（含格式跟随）"
+
+
+# ---------------------------------------------------------------- 按列映射 / 公式下拉写入
+def _airsync_col_index(spec: str) -> Optional[int]:
+    """目标列写法 → 列号：支持 A/B/AA 与 1/2/3；表头名返回 None。"""
+    text = str(spec or "").strip()
+    if not text:
+        return None
+    if text.isdigit():
+        n = int(text)
+        return n if n >= 1 else None
+    if re.fullmatch(r"[A-Za-z]{1,3}", text):
+        n = 0
+        for ch in text.upper():
+            n = n * 26 + (ord(ch) - 64)
+        return n
+    return None
+
+
+def _airsync_result_ok(body: dict) -> bool:
+    """AirScript 返回 data.result[0].success 视为成功。"""
+    result = body.get("data", {}).get("result") or []
+    if not (isinstance(result, list) and result and isinstance(result[0], dict)):
+        return False
+    first = result[0]
+    return bool(first.get("success")) and not first.get("error")
+
+
+def airsync_append_mapped(
+    webhook: str,
+    token: str,
+    sheet: str,
+    start_col: int,
+    mapped_columns: List[Tuple[str, List[str]]],
+    fill_columns: List[str],
+    row_count: int,
+    timeout: int = 30,
+) -> Tuple[bool, str]:
+    """按列映射追加写入，并可选把上一行公式下拉到新行。
+
+    mapped_columns: [(目标列, 该列逐行值)]；目标列支持 A/1/表头名。
+    fill_columns:   [目标列]；调用脚本 copyFillDown 把最后一条已有数据行的
+                    公式/内容向下填充 row_count 行（相对引用由 WPS 自动调整）。
+    未配置的列完全不触碰；定位末尾仍以 start_col 为锚点。
+    """
+    import requests
+
+    if not webhook or not token:
+        return False, "未配置 AirScript webhook 或脚本令牌"
+    if row_count <= 0:
+        return True, "无可写入行（0 行），跳过"
+    if not mapped_columns and not fill_columns:
+        return True, "未配置列映射或公式下拉，跳过"
+
+    headers = {
+        "Content-Type": "application/json",
+        "AirScript-Token": token,
+        "User-Agent": _AIRSCRIPT_UA,
+    }
+
+    def _call(argv: dict) -> tuple:
+        try:
+            resp = requests.post(
+                webhook, json={"Context": {"argv": argv}},
+                headers=headers, timeout=timeout,
+            )
+        except Exception as exc:
+            return False, {"http_error": repr(exc)}
+        if resp.status_code != 200:
+            return False, {"http_status": resp.status_code, "body": resp.text[:200]}
+        try:
+            body = resp.json()
+        except ValueError:
+            return True, {"non_json": resp.text[:120]}
+        if body.get("error"):
+            return False, {"script_error": body["error"]}
+        return True, body
+
+    # ---------- 定位末尾行与表头行 ----------
+    anchor = max(int(start_col or 1), 1)
+    insert_row = None
+    header_row = 1
+    used_cols = 0
+    ok0, body0 = _call({"function": "getUsedRangeData", "isGetData": False,
+                        "thisSheetName": sheet or ""})
+    if ok0 and not body0.get("non_json"):
+        result0 = body0.get("data", {}).get("result") or []
+        item0 = result0[0] if (isinstance(result0, list) and result0) else None
+        d0 = item0.get("data") if isinstance(item0, dict) else None
+        if isinstance(d0, list) and len(d0) >= 2:
+            start_row = int(d0[0])
+            header_row = start_row
+            used_rows = int(d0[2]) if len(d0) >= 3 else 0
+            used_cols = int(d0[3]) if len(d0) >= 4 else 0
+            look_rows = max(used_rows, 1) + 200
+            cell = _col_letter(anchor)
+            ok1, body1 = _call({
+                "function": "getRangeValues",
+                "address": f"{cell}{start_row}:{cell}{start_row + look_rows}",
+                "thisSheetName": sheet or "",
+            })
+            if ok1 and not body1.get("non_json"):
+                res1 = body1.get("data", {}).get("result")
+                if isinstance(res1, list) and res1 and isinstance(res1[0], dict):
+                    vals = res1[0].get("values") or []
+                    for k in range(len(vals) - 1, -1, -1):
+                        v = vals[k]
+                        if isinstance(v, list):
+                            v = v[0] if v else None
+                        if v is not None and not (isinstance(v, str) and not v.strip()):
+                            insert_row = start_row + k + 1
+                            break
+    if insert_row is None:
+        ok, body = _call({"function": "getUsedRangeData", "isGetData": False,
+                          "thisSheetName": sheet or ""})
+        if not ok:
+            return False, f"读取表格末尾失败: {body}"
+        if body.get("non_json"):
+            return False, f"读取表格末尾失败: {body['non_json']}"
+        result = body.get("data", {}).get("result") or []
+        used = None
+        if isinstance(result, list) and result and isinstance(result[0], dict):
+            d = result[0].get("data")
+            if isinstance(d, list) and len(d) >= 4:
+                used = d
+        if not used:
+            return False, f"读取表格末尾失败: 无法解析响应 {result}"
+        header_row = int(used[0])
+        used_cols = int(used[3])
+        insert_row = int(used[0]) + int(used[2])
+
+    # ---------- 解析目标列（表头名优先，再按列字母/列号） ----------
+    header_map: Dict[str, int] = {}
+    last_col = max(used_cols, 26)
+    addr = f"A{header_row}:{_col_letter(last_col)}{header_row}"
+    okh, bodyh = _call({"function": "getRangeValues", "address": addr,
+                        "thisSheetName": sheet or ""})
+    if okh and not bodyh.get("non_json"):
+        resh = bodyh.get("data", {}).get("result")
+        if isinstance(resh, list) and resh and isinstance(resh[0], dict):
+            vals = resh[0].get("values") or []
+            row_vals = vals[0] if vals and isinstance(vals[0], list) else vals
+            for i, v in enumerate(row_vals):
+                name = str(v or "").strip()
+                if name and name not in header_map:
+                    header_map[name] = i + 1
+                    header_map.setdefault(name.casefold(), i + 1)
+
+    def _resolve(spec: str) -> Optional[int]:
+        text = str(spec or "").strip()
+        # 表头名优先：ID/NO 这类与列字母同形的表头不会被误判成列号
+        if text:
+            hit = header_map.get(text) or header_map.get(text.casefold())
+            if hit:
+                return hit
+        return _airsync_col_index(text)
+
+    resolved: List[Tuple[int, List[str]]] = []
+    for target, values in mapped_columns:
+        idx = _resolve(target)
+        if idx is None:
+            return False, f"目标列「{target}」无法解析（表头名不存在）"
+        resolved.append((idx, [str(v) for v in values]))
+    fill_idx: List[int] = []
+    for target in fill_columns:
+        idx = _resolve(target)
+        if idx is None:
+            return False, f"公式下拉目标列「{target}」无法解析（表头名不存在）"
+        fill_idx.append(idx)
+
+    overlap = {i for i, _ in resolved} & set(fill_idx)
+    if overlap:
+        return False, f"目标列 {_col_letter(sorted(overlap)[0])} 同时配置了映射和公式下拉"
+
+    if fill_idx and insert_row <= header_row:
+        return False, "目标表还没有可参考的上一行公式，无法下拉填充"
+
+    # ---------- 逐列写值（未配置的列不触碰） ----------
+    written_addrs: List[str] = []
+    for idx, values in resolved:
+        if len(values) < row_count:
+            values = list(values) + [""] * (row_count - len(values))
+        col = _col_letter(idx)
+        addr = f"{col}{insert_row}:{col}{insert_row + row_count - 1}"
+        ok, body = _call({
+            "function": "setRangeValuesWithFormat",
+            "address": addr,
+            "values": [[v] for v in values[:row_count]],
+            "thisSheetName": sheet or "",
+            "formatFromRow": max(header_row, insert_row - 1),
+        })
+        if not (ok and not body.get("non_json") and _airsync_result_ok(body)):
+            ok2, body2 = _call({
+                "function": "setRangeValues",
+                "address": addr,
+                "values": [[v] for v in values[:row_count]],
+                "thisSheetName": sheet or "",
+            })
+            if not (ok2 and not body2.get("non_json") and _airsync_result_ok(body2)):
+                return False, f"写入 {addr} 失败: {body2}"
+        written_addrs.append(addr)
+
+    # ---------- 公式下拉（需要在 AirScript 中新增 copyFillDown） ----------
+    fill_detail = ""
+    if fill_idx:
+        letters = [_col_letter(i) for i in fill_idx]
+        ok, body = _call({
+            "function": "copyFillDown",
+            "thisSheetName": sheet or "",
+            "columns": letters,
+            "fromRow": insert_row - 1,
+            "count": row_count,
+        })
+        if not (ok and not body.get("non_json") and _airsync_result_ok(body)):
+            detail = str(body)
+            if re.search(r"copyFillDown|not a function|undefined|未定义|not defined",
+                         detail, re.IGNORECASE):
+                return False, ("AirScript 脚本未提供 copyFillDown 函数，"
+                               "请先按界面提示更新脚本后再试")
+            return False, f"公式下拉失败: {body}"
+        fill_detail = f"；公式下拉 {'/'.join(letters)}（{row_count} 行）"
+
+    detail = f"映射写入 {', '.join(written_addrs) or '无'}{fill_detail}"
+    return True, detail

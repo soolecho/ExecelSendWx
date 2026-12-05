@@ -177,6 +177,29 @@ def _new_task_id() -> str:
     return datetime.now().strftime("mon_%Y%m%d%H%M%S%f")
 
 
+def _normalize_mappings(value) -> List[Dict[str, str]]:
+    """规范化列映射列表：[{target, source}]，去空、按目标列去重。"""
+    result: List[Dict[str, str]] = []
+    seen = set()
+    if not isinstance(value, list):
+        return result
+    for item in value:
+        target = source = ""
+        if isinstance(item, dict):
+            target = str(item.get("target") or "").strip()
+            source = str(item.get("source") or "").strip()
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            target, source = str(item[0] or "").strip(), str(item[1] or "").strip()
+        if not target or not source:
+            continue
+        key = target.upper()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append({"target": target, "source": source})
+    return result
+
+
 def _split_list(value) -> List[str]:
     """逗号/分号/换行分隔多值 → 去空去重列表。"""
     if isinstance(value, list):
@@ -291,6 +314,13 @@ class MonitorTask:
     airsync_sheet: str = ""     # 目标 sheet 名；留空 = 表内活动表
     airsync_start_col: int = 1  # 起始列，1=A，2=B ...
     airsync_col_count: int = 0  # 每行写入列数；0=写入该行全部列
+    # 列映射写入：按「目标列 ← 来源列」逐列写入，目标列支持 A/1/表头名。
+    # 开启后忽略「起始列/列数」，只写映射中配置的列，未配置的列不动。
+    airsync_mapping_enabled: bool = False
+    airsync_mappings: List[Dict[str, str]] = field(default_factory=list)
+    # 公式下拉填充：把目标表最后一行的公式/内容向下填充到本次新增行（相对引用随行调整）。
+    airsync_fill_enabled: bool = False
+    airsync_fill_columns: List[str] = field(default_factory=list)
     # airsync 已写标记：记录最近一次成功写入智能表格的行键（new_keys 副本）。
     # 同一批因微信发送失败保留基线重试时，若行键与已写标记一致则跳过 airsync 重复写入；
     # 微信发送全部成功后随基线推进一并清空。旧配置默认空 = 正常写入。
@@ -422,6 +452,10 @@ class MonitorTask:
             airsync_sheet=_s("airsync_sheet"),
             airsync_start_col=max(1, _i("airsync_start_col", 1)),
             airsync_col_count=max(0, _i("airsync_col_count", 0)),
+            airsync_mapping_enabled=_b("airsync_mapping_enabled", False),
+            airsync_mappings=_normalize_mappings(data.get("airsync_mappings")),
+            airsync_fill_enabled=_b("airsync_fill_enabled", False),
+            airsync_fill_columns=_split_list(data.get("airsync_fill_columns")),
             airsync_written_keys=[
                 str(k) for k in data.get("airsync_written_keys", [])
                 if isinstance(k, (str, int, float))
