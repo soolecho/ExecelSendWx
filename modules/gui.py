@@ -8749,6 +8749,7 @@ class MonitorTab(QWidget):
         self.airsync_fill_check.setToolTip(
             "勾选后，把目标表最后一行的公式向下填充到本次新增的每一行，\n"
             "相对引用由 WPS 自动调整；需要在 AirScript 脚本中新增 copyFillDown 函数。\n"
+            "只勾选此项也会正常写入数据行，无需另外配置列映射。\n"
             "目标列可填单个（G）、区间（G:J）、多列（G,H,J）或表头名称。")
         adl.addWidget(self.airsync_fill_check)
         self.airsync_fill_table = QTableWidget(0, 1)

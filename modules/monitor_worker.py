@@ -598,11 +598,14 @@ class MonitorWorker(QThread):
                 for c in (getattr(task, "airsync_fill_columns", []) or [])
                 if str(c).strip()
             ]
-            use_mapped = (
+            mapping_enabled = (
                 bool(getattr(task, "airsync_mapping_enabled", False)) and bool(mappings)
-            ) or (
+            )
+            fill_enabled = (
                 bool(getattr(task, "airsync_fill_enabled", False)) and bool(fill_cols)
             )
+            # 只有配置了列映射才走映射写入；只开公式下拉时仍按原方式写数据，写完再下拉
+            use_mapped = mapping_enabled
 
             if use_mapped:
                 # 映射/下拉按原始表头取值，未配置的列不写
@@ -679,6 +682,7 @@ class MonitorWorker(QThread):
                             task.airsync_webhook, task.airsync_token,
                             task.airsync_sheet, task.airsync_start_col,
                             task.airsync_col_count, pending_rows,
+                            fill_columns=fill_cols if fill_enabled else None,
                         )
                         if ok:
                             # 合并（并集）而非覆盖：本轮真正新增的行键并入历史已写记录，

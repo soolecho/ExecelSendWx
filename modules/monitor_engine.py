@@ -522,6 +522,7 @@ def airsync_append(
     col_count: int,
     rows: List[List[str]],
     timeout: int = 30,
+    fill_columns: Optional[List[str]] = None,
 ) -> Tuple[bool, str]:
     """把清洗/提取后的多行数据追加写入智能表格（AirScript 通用工具库脚本）。
 
@@ -529,6 +530,7 @@ def airsync_append(
     支持 function= getUsedRangeData / setRangeValues）。流程分两步：
       1) getUsedRangeData 取已用区域 [startRow, startCol, nRows, nCols] → 计算末尾空行
       2) setRangeValues 把 rows（已去掉首行标题）从末尾空行写入指定列起
+    fill_columns 非空时，写完数据后用 copyFillDown 把上一行公式下拉到新增行。
     rows 为空时跳过写入；返回 (成功?, 详情)。
     """
     import requests
@@ -582,6 +584,7 @@ def airsync_append(
     col_end = col_begin + n_cols - 1
 
     insert_row = None
+    used_cols = 0
     ok0, body0 = _call({"function": "getUsedRangeData", "isGetData": False,
                         "thisSheetName": sheet or ""})
     if ok0 and not body0.get("non_json"):
@@ -591,6 +594,7 @@ def airsync_append(
         if isinstance(d0, list) and len(d0) >= 2:
             start_row, start_col_used = int(d0[0]), int(d0[1])
             used_rows = int(d0[2]) if len(d0) >= 3 else 0
+            used_cols = int(d0[3]) if len(d0) >= 4 else 0
             # 读取起始列真实值，从下向上找最后一个非空单元格
             look_rows = max(used_rows, 1) + 200  # 多读一段兜底
             start_cell = _col_letter(col_begin)
@@ -633,9 +637,59 @@ def airsync_append(
             return False, f"读取表格末尾失败: 无法解析 getUsedRangeData 响应 {result}"
         start_row = int(used[0])
         insert_row = start_row + int(used[2])
+        used_cols = int(used[3])
         if col_begin < int(used[1]):
             # 用户指定的起始列可能在工作表已用区域的左侧，直接以指定列为准
             col_begin = max(int(start_col or 1), 1)
+
+    # ---------- 公式下拉列解析（只开下拉、未配置映射时也生效） ----------
+    fill_specs = expand_fill_columns(fill_columns or [])
+    fill_letters: List[str] = []
+    if fill_specs:
+        header_map: Dict[str, int] = {}
+        if used_cols > 0:
+            end_letter = _col_letter(max(used_cols, 26))
+            okh, bodyh = _call({
+                "function": "getRangeValues",
+                "address": f"A{start_row}:{end_letter}{start_row}",
+                "thisSheetName": sheet or "",
+            })
+            if okh and not bodyh.get("non_json"):
+                resh = bodyh.get("data", {}).get("result")
+                if isinstance(resh, list) and resh and isinstance(resh[0], dict):
+                    vals = resh[0].get("values") or []
+                    row_vals = vals[0] if vals and isinstance(vals[0], list) else vals
+                    for j, v in enumerate(row_vals):
+                        name = str(v or "").strip()
+                        if name and name not in header_map:
+                            header_map[name] = j + 1
+                            header_map.setdefault(name.casefold(), j + 1)
+
+        def _resolve_fill(spec: str) -> Optional[int]:
+            text = str(spec or "").strip()
+            # 表头名优先：ID/NO 这类与列字母同形的表头不会被误判成列号
+            if text:
+                hit = header_map.get(text) or header_map.get(text.casefold())
+                if hit:
+                    return hit
+            return _airsync_col_index(text)
+
+        unknown: List[str] = []
+        for spec in fill_specs:
+            idx = _resolve_fill(spec)
+            if idx is None:
+                unknown.append(spec)
+            else:
+                fill_letters.append(_col_letter(idx))
+        if unknown:
+            return False, f"公式下拉目标列无法解析: {', '.join(unknown)}"
+        # 下拉列不能落在本次数据写入的列区间内，否则会把刚写入的值覆盖成上一行公式
+        for letter in fill_letters:
+            idx = _airsync_col_index(letter)
+            if idx is not None and col_begin <= idx <= col_end:
+                return False, (
+                    f"公式下拉列 {letter} 与数据写入列 "
+                    f"{_col_letter(col_begin)}:{_col_letter(col_end)} 重叠")
 
     # ---------- 第 2 步：批量写入（写值 + 跟随上方行格式） ----------
     address = f"{_col_letter(col_begin)}{insert_row}:{_col_letter(col_end)}{insert_row + len(data_rows) - 1}"
@@ -681,8 +735,29 @@ def airsync_append(
         )
         if not ok_flag:
             return False, f"脚本未确认写入成功: {result3}"
-        return True, f"追加 {len(data_rows)} 行到 {address}（旧脚本，无格式跟随）"
-    return True, f"追加 {len(data_rows)} 行到 {address}（含格式跟随）"
+        detail = f"追加 {len(data_rows)} 行到 {address}（旧脚本，无格式跟随）"
+    else:
+        detail = f"追加 {len(data_rows)} 行到 {address}（含格式跟随）"
+
+    if not fill_letters:
+        return True, detail
+    if insert_row <= 1:
+        return True, detail + "；公式下拉跳过（目标表还没有可参考的上一行）"
+    okf, bodyf = _call({
+        "function": "copyFillDown",
+        "thisSheetName": sheet or "",
+        "columns": fill_letters,
+        "fromRow": insert_row - 1,
+        "count": len(data_rows),
+    })
+    if not okf:
+        return True, detail + f"；公式下拉失败: {bodyf}"
+    if bodyf.get("non_json"):
+        return True, detail + f"；公式下拉失败: {bodyf['non_json']}"
+    if not _airsync_result_ok(bodyf):
+        resf = bodyf.get("data", {}).get("result") or []
+        return True, detail + f"；公式下拉失败: {resf}"
+    return True, detail + f"；公式下拉 {'/'.join(fill_letters)}"
 
 
 # ---------------------------------------------------------------- 按列映射 / 公式下拉写入
