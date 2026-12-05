@@ -903,7 +903,23 @@ def airsync_append_mapped(
                 return False, ("AirScript 脚本未提供 copyFillDown 函数，"
                                "请先按界面提示更新脚本后再试")
             return False, f"公式下拉失败: {body}"
-        fill_detail = f"；公式下拉 {'/'.join(letters)}（{row_count} 行）"
+        # 新脚本会返回 filled（按公式下拉）/copied（按值复制）明细；
+        # 旧脚本只返回 success，此时按请求列展示。
+        result_fill = body.get("data", {}).get("result") or []
+        first_fill = (
+            result_fill[0]
+            if isinstance(result_fill, list) and result_fill
+            and isinstance(result_fill[0], dict) else {}
+        )
+        filled = [str(c) for c in (first_fill.get("filled") or [])]
+        copied = [str(c) for c in (first_fill.get("copied") or [])]
+        fill_parts = []
+        if filled:
+            fill_parts.append("公式 " + "/".join(filled))
+        if copied:
+            fill_parts.append("复制 " + "/".join(copied))
+        fill_text = "；".join(fill_parts) or "/".join(letters)
+        fill_detail = f"；公式下拉 {fill_text}（{row_count} 行）"
 
     detail = f"映射写入 {', '.join(written_addrs) or '无'}{fill_detail}"
     return True, detail

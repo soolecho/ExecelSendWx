@@ -119,24 +119,73 @@ INSTANCE_LOCK_NAME = "ExcelSendWx.lock"
 # 无边框主窗口的背板圆角半径（与内部卡片 14px 圆角视觉一致，略大更自然）
 WINDOW_CORNER_RADIUS = 16
 # AirScript 公式下拉函数：目标表最后一行公式复制到新增行（相对引用自动调整）。
+# 参考 wps-bitable-sync 的成熟写法：优先 FillDown（从上一行开始，引用逐行调整），
+# 不支持时退回 AutoFill / 整列 Copy，兼容不同 WPS 版本。
 _AIRSCRIPT_FILL_SNIPPET = """// 放入 AirScript 脚本，并在入口按 function 分发处增加：
 // if (fn === 'copyFillDown') return copyFillDown(argv);
 function copyFillDown(params) {
-  const name = params.thisSheetName || "";
-  const sheet = name ? Application.Sheets.Item(name) : Application.ActiveSheet;
-  const fromRow = Number(params.fromRow || 0);
-  const count = Number(params.count || 0);
-  const cols = params.columns || [];
+  var name = params.thisSheetName || "";
+  var sheet = name ? _fillSheet(name) : Application.ActiveSheet;
+  var fromRow = Number(params.fromRow || 0);
+  var count = Number(params.count || 0);
+  var cols = params.columns || [];
   if (!fromRow || count <= 0 || !cols.length) {
     return { success: false, error: "copyFillDown 参数不完整" };
   }
-  for (let i = 0; i < cols.length; i++) {
-    const col = String(cols[i]);
-    const src = sheet.Range(col + fromRow);
-    const dst = sheet.Range(col + (fromRow + 1) + ":" + col + (fromRow + count));
-    src.Copy(dst);
+  var out = { success: true, filled: [], copied: [] };
+  for (var i = 0; i < cols.length; i++) {
+    var col = String(cols[i] || "").replace(/[^A-Za-z]/g, "").toUpperCase();
+    if (!col) { continue; }
+    var src = sheet.Range(col + fromRow);
+    var dst = sheet.Range(col + (fromRow + 1) + ":" + col + (fromRow + count));
+    var formula = "";
+    try { formula = src.Formula; } catch (e) {}
+    formula = formula === null || formula === undefined ? "" : String(formula);
+    if (formula && formula.charAt(0) === "=") {
+      // 公式：从上一行开始向下 FillDown，相对引用由 WPS 逐行调整
+      try {
+        var fillRange = sheet.Range(col + fromRow + ":" + col + (fromRow + count));
+        try { fillRange.FillDown(); }
+        catch (eFill) { src.AutoFill(fillRange); }
+        out.filled.push(col);
+        continue;
+      } catch (e1) {
+        // 公式接口不可用时退回整列复制
+      }
+    }
+    // 非公式（或公式接口失败）：复制上一行的值与格式，保持原行为
+    try {
+      src.Copy(dst);
+      out.copied.push(col);
+    } catch (e2) {
+      out.success = false;
+      out.error = "列 " + col + " 下拉填充失败：" + e2.message;
+      break;
+    }
   }
-  return { success: true };
+  return out;
+}
+
+function _fillSheet(name) {
+  try {
+    var wb = Application.ActiveWorkbook;
+    if (wb && wb.Sheets) {
+      for (var i = 1; i <= wb.Sheets.Count; i++) {
+        var s = _sheetAt(wb, i);
+        if (s && s.Name === name) { return s; }
+      }
+      for (var j = 1; j <= wb.Sheets.Count; j++) {
+        var t = _sheetAt(wb, j);
+        if (t && t.Name && t.Name.indexOf(name) >= 0) { return t; }
+      }
+    }
+  } catch (e) {}
+  return Application.Sheets.Item(name);
+}
+
+function _sheetAt(wb, index) {
+  try { return wb.Sheets(index); } catch (e) {}
+  return wb.Sheets.Item(index);
 }
 """
 # 与 installer.iss 的 Run 键值名一致，确保安装器勾选和托盘菜单勾选操作同一注册表项
