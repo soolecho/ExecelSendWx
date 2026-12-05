@@ -8748,7 +8748,8 @@ class MonitorTab(QWidget):
         self.airsync_fill_check = QCheckBox("公式下拉填充（复制上一行公式到新增行）")
         self.airsync_fill_check.setToolTip(
             "勾选后，把目标表最后一行的公式向下填充到本次新增的每一行，\n"
-            "相对引用由 WPS 自动调整；需要在 AirScript 脚本中新增 copyFillDown 函数。")
+            "相对引用由 WPS 自动调整；需要在 AirScript 脚本中新增 copyFillDown 函数。\n"
+            "目标列可填单个（G）、区间（G:J）、多列（G,H,J）或表头名称。")
         adl.addWidget(self.airsync_fill_check)
         self.airsync_fill_table = QTableWidget(0, 1)
         self.airsync_fill_table.setHorizontalHeaderLabels(["目标列"])
@@ -9655,13 +9656,16 @@ class MonitorTab(QWidget):
         return result
 
     def _collect_airsync_fill_columns(self) -> List[str]:
+        from modules.monitor_engine import expand_fill_columns
+
         result = []
         for r in range(self.airsync_fill_table.rowCount()):
             item = self.airsync_fill_table.item(r, 0)
             target = (item.text() if item else "").strip()
             if target:
                 result.append(target)
-        return result
+        # 支持在一格里写 G:J 或 G,H,J，统一展开为逐列后保存
+        return expand_fill_columns(result)
 
     def _populate_airsync_mapping_table(self, mappings):
         self.airsync_mapping_table.setRowCount(0)

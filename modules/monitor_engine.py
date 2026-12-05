@@ -711,6 +711,36 @@ def _airsync_result_ok(body: dict) -> bool:
     return bool(first.get("success")) and not first.get("error")
 
 
+def expand_fill_columns(specs: List[str]) -> List[str]:
+    """展开公式下拉列写法：支持 G:J 区间、G,H,J 多列与表头名；去重保序。"""
+    result: List[str] = []
+    seen = set()
+
+    def _add(text: str) -> None:
+        key = text.upper()
+        if key and key not in seen:
+            seen.add(key)
+            result.append(text)
+
+    for raw in (specs or []):
+        for part in re.split(r"[,，;；]+", str(raw or "")):
+            part = part.strip()
+            if not part:
+                continue
+            m = re.fullmatch(
+                r"([A-Za-z]{1,3}|\d+)\s*[:：]\s*([A-Za-z]{1,3}|\d+)", part)
+            if m:
+                a = _airsync_col_index(m.group(1))
+                b = _airsync_col_index(m.group(2))
+                if a and b:
+                    lo, hi = (a, b) if a <= b else (b, a)
+                    for n in range(lo, hi + 1):
+                        _add(_col_letter(n))
+                    continue
+            _add(part)
+    return result
+
+
 def airsync_append_mapped(
     webhook: str,
     token: str,
@@ -734,6 +764,8 @@ def airsync_append_mapped(
         return False, "未配置 AirScript webhook 或脚本令牌"
     if row_count <= 0:
         return True, "无可写入行（0 行），跳过"
+    # G:J / G,H,J 等写法先展开为逐列，未配置的列不触碰
+    fill_columns = expand_fill_columns(fill_columns)
     if not mapped_columns and not fill_columns:
         return True, "未配置列映射或公式下拉，跳过"
 
