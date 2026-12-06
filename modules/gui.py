@@ -11443,13 +11443,11 @@ class GlobalSettingsTab(QWidget):
 
         def job():
             client = AgentWeChatClient(base, token, account, timeout=8.0)
-            client.ensure_account()
-            try:
-                client.health()
-                health_txt = "health ok"
-            except Exception as exc:
-                health_txt = f"health 检查失败（不影响发送）：{exc}"
-            return client.account, health_txt
+            # 先确认服务与 Token 可用（能读到账号），再查微信在线状态：
+            # 避免「测试连接成功」但「立即检测失败」看起来互相矛盾
+            account_id = client.ensure_account()
+            online, detail = client.probe_status()
+            return account_id, online, detail
 
         self.agent_test_btn.setEnabled(False)
         self.agent_status_label.setText("正在连接…")
@@ -11463,10 +11461,16 @@ class GlobalSettingsTab(QWidget):
     def _on_agent_test_done(self, ok: bool, result, error: str) -> None:
         self.agent_test_btn.setEnabled(True)
         if ok:
-            account, health_txt = result
-            self.agent_status_label.setText(
-                f"✅ 连接成功，account={account}（{health_txt}）")
-            logger.info("[Agent API] 测试连接成功 account=%s", account)
+            account, online, detail = result
+            if online:
+                self.agent_status_label.setText(
+                    f"✅ 连接成功，account={account}；{detail}")
+                logger.info("[Agent API] 测试连接成功 account=%s", account)
+            else:
+                # 服务和 Token 没问题，但微信登录态不在线，发送会失败
+                self.agent_status_label.setText(
+                    f"⚠️ 服务和 Token 正常，account={account}；{detail}")
+                logger.warning("[Agent API] 服务可用但微信未在线：%s", detail)
         else:
             self.agent_status_label.setText(f"❌ 连接失败：{error}")
             logger.warning("[Agent API] 测试连接失败：%s", error)
