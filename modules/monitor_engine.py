@@ -523,6 +523,8 @@ def airsync_append(
     rows: List[List[str]],
     timeout: int = 30,
     fill_columns: Optional[List[str]] = None,
+    fill_lookback: int = 50,
+    fill_repair: bool = False,
 ) -> Tuple[bool, str]:
     """把清洗/提取后的多行数据追加写入智能表格（AirScript 通用工具库脚本）。
 
@@ -749,15 +751,19 @@ def airsync_append(
         "columns": fill_letters,
         "fromRow": insert_row - 1,
         "count": len(data_rows),
+        # 上一行为空时向上回溯找模板；锚点列空行视为数据区分界
+        "lookback": max(1, int(fill_lookback or 50)),
+        "anchorColumn": _col_letter(col_begin),
+        "repair": bool(fill_repair),
+        "dataStartRow": max(int(start_row) + 1, 1),
     })
     if not okf:
         return True, detail + f"；公式下拉失败: {bodyf}"
     if bodyf.get("non_json"):
         return True, detail + f"；公式下拉失败: {bodyf['non_json']}"
     if not _airsync_result_ok(bodyf):
-        resf = bodyf.get("data", {}).get("result") or []
-        return True, detail + f"；公式下拉失败: {resf}"
-    return True, detail + f"；公式下拉 {'/'.join(fill_letters)}"
+        return True, detail + f"；公式下拉失败: {_airsync_result_error(bodyf)}"
+    return True, detail + f"；公式下拉 {'/'.join(fill_letters)}{_airsync_repaired_text(bodyf)}"
 
 
 # ---------------------------------------------------------------- 按列映射 / 公式下拉写入
@@ -784,6 +790,37 @@ def _airsync_result_ok(body: dict) -> bool:
         return False
     first = result[0]
     return bool(first.get("success")) and not first.get("error")
+
+
+def _airsync_result_error(body: dict) -> str:
+    """提取 AirScript 返回的第一条错误信息，便于日志阅读。"""
+    if body.get("non_json"):
+        return str(body["non_json"])
+    result = body.get("data", {}).get("result") or []
+    if isinstance(result, list) and result and isinstance(result[0], dict):
+        err = result[0].get("error")
+        if err:
+            return str(err)
+    return str(body)
+
+
+def _airsync_repaired_text(body: dict) -> str:
+    """提取「修复历史空白」结果：{列: 修复行数} → 日志片段。"""
+    result = body.get("data", {}).get("result") or []
+    if not (isinstance(result, list) and result and isinstance(result[0], dict)):
+        return ""
+    repaired = result[0].get("repaired") or {}
+    if not isinstance(repaired, dict):
+        return ""
+    parts = []
+    for col, cnt in repaired.items():
+        try:
+            n = int(cnt or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n > 0:
+            parts.append(f"{col}({n})")
+    return "；修复空白 " + "/".join(parts) if parts else ""
 
 
 def expand_fill_columns(specs: List[str]) -> List[str]:
@@ -825,6 +862,8 @@ def airsync_append_mapped(
     fill_columns: List[str],
     row_count: int,
     timeout: int = 30,
+    fill_lookback: int = 50,
+    fill_repair: bool = False,
 ) -> Tuple[bool, str]:
     """按列映射追加写入，并可选把上一行公式下拉到新行。
 
@@ -1002,31 +1041,39 @@ def airsync_append_mapped(
             "columns": letters,
             "fromRow": insert_row - 1,
             "count": row_count,
+            # 上一行为空时向上回溯找模板；锚点列空行视为数据区分界
+            "lookback": max(1, int(fill_lookback or 50)),
+            "anchorColumn": _col_letter(anchor),
+            "repair": bool(fill_repair),
+            "dataStartRow": max(int(header_row) + 1, 1),
         })
         if not (ok and not body.get("non_json") and _airsync_result_ok(body)):
-            detail = str(body)
+            err_text = _airsync_result_error(body)
             if re.search(r"copyFillDown|not a function|undefined|未定义|not defined",
-                         detail, re.IGNORECASE):
-                return False, ("AirScript 脚本未提供 copyFillDown 函数，"
-                               "请先按界面提示更新脚本后再试")
-            return False, f"公式下拉失败: {body}"
-        # 新脚本会返回 filled（按公式下拉）/copied（按值复制）明细；
-        # 旧脚本只返回 success，此时按请求列展示。
-        result_fill = body.get("data", {}).get("result") or []
-        first_fill = (
-            result_fill[0]
-            if isinstance(result_fill, list) and result_fill
-            and isinstance(result_fill[0], dict) else {}
-        )
-        filled = [str(c) for c in (first_fill.get("filled") or [])]
-        copied = [str(c) for c in (first_fill.get("copied") or [])]
-        fill_parts = []
-        if filled:
-            fill_parts.append("公式 " + "/".join(filled))
-        if copied:
-            fill_parts.append("复制 " + "/".join(copied))
-        fill_text = "；".join(fill_parts) or "/".join(letters)
-        fill_detail = f"；公式下拉 {fill_text}（{row_count} 行）"
+                         err_text, re.IGNORECASE):
+                err_text = ("AirScript 脚本未提供 copyFillDown 函数，"
+                            "请先按界面提示更新脚本")
+            # 数据行已写入，公式失败只告警，不判整批失败（否则下一轮会重复写数据）
+            fill_detail = f"；公式下拉失败: {err_text}"
+        else:
+            # 新脚本会返回 filled（按公式下拉）/copied（按值复制）明细；
+            # 旧脚本只返回 success，此时按请求列展示。
+            result_fill = body.get("data", {}).get("result") or []
+            first_fill = (
+                result_fill[0]
+                if isinstance(result_fill, list) and result_fill
+                and isinstance(result_fill[0], dict) else {}
+            )
+            filled = [str(c) for c in (first_fill.get("filled") or [])]
+            copied = [str(c) for c in (first_fill.get("copied") or [])]
+            fill_parts = []
+            if filled:
+                fill_parts.append("公式 " + "/".join(filled))
+            if copied:
+                fill_parts.append("复制 " + "/".join(copied))
+            fill_text = "；".join(fill_parts) or "/".join(letters)
+            fill_detail = (f"；公式下拉 {fill_text}（{row_count} 行）"
+                           f"{_airsync_repaired_text(body)}")
 
     detail = f"映射写入 {', '.join(written_addrs) or '无'}{fill_detail}"
     return True, detail

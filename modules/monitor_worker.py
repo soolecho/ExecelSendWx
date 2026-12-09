@@ -654,6 +654,10 @@ class MonitorWorker(QThread):
                                 mapped_columns,
                                 fill_cols if getattr(task, "airsync_fill_enabled", False) else [],
                                 len(pending_clean),
+                                fill_lookback=getattr(
+                                    task, "airsync_fill_lookback", 50),
+                                fill_repair=bool(getattr(
+                                    task, "airsync_fill_repair", False)),
                             )
                             if ok:
                                 task.airsync_written_keys = sorted(
@@ -683,6 +687,10 @@ class MonitorWorker(QThread):
                             task.airsync_sheet, task.airsync_start_col,
                             task.airsync_col_count, pending_rows,
                             fill_columns=fill_cols if fill_enabled else None,
+                            fill_lookback=getattr(
+                                task, "airsync_fill_lookback", 50),
+                            fill_repair=bool(getattr(
+                                task, "airsync_fill_repair", False)),
                         )
                         if ok:
                             # 合并（并集）而非覆盖：本轮真正新增的行键并入历史已写记录，

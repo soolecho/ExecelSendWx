@@ -321,6 +321,10 @@ class MonitorTask:
     # 公式下拉填充：把目标表最后一行的公式/内容向下填充到本次新增行（相对引用随行调整）。
     airsync_fill_enabled: bool = False
     airsync_fill_columns: List[str] = field(default_factory=list)
+    # 上一行为空时向上回溯的行数；找不到模板时再从数据区开头向后兜底查找。
+    airsync_fill_lookback: int = 50
+    # 修复历史空白：把历史行里空白的公式单元格按上方最近的公式补齐。
+    airsync_fill_repair: bool = False
     # airsync 已写标记：记录最近一次成功写入智能表格的行键（new_keys 副本）。
     # 同一批因微信发送失败保留基线重试时，若行键与已写标记一致则跳过 airsync 重复写入；
     # 微信发送全部成功后随基线推进一并清空。旧配置默认空 = 正常写入。
@@ -456,6 +460,9 @@ class MonitorTask:
             airsync_mappings=_normalize_mappings(data.get("airsync_mappings")),
             airsync_fill_enabled=_b("airsync_fill_enabled", False),
             airsync_fill_columns=_split_list(data.get("airsync_fill_columns")),
+            airsync_fill_lookback=min(
+                500, max(1, _i("airsync_fill_lookback", 50))),
+            airsync_fill_repair=_b("airsync_fill_repair", False),
             airsync_written_keys=[
                 str(k) for k in data.get("airsync_written_keys", [])
                 if isinstance(k, (str, int, float))

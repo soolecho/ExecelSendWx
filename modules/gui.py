@@ -118,9 +118,9 @@ APP_TITLE = "表格自动发送By春风予Lu"
 INSTANCE_LOCK_NAME = "ExcelSendWx.lock"
 # 无边框主窗口的背板圆角半径（与内部卡片 14px 圆角视觉一致，略大更自然）
 WINDOW_CORNER_RADIUS = 16
-# AirScript 公式下拉函数：目标表最后一行公式复制到新增行（相对引用自动调整）。
-# 参考 wps-bitable-sync 的成熟写法：优先 FillDown（从上一行开始，引用逐行调整），
-# 不支持时退回 AutoFill / 整列 Copy，兼容不同 WPS 版本。
+# AirScript 公式下拉函数：向上回溯找最近的公式/内容作模板，再写入新增行。
+# 不再只认"上一行"：上一行为空时继续向上找（默认 50 行），并用锚点列的空行
+# 作为数据区分界，避免跨区块取错公式。写入后用首/末行校验，失败会明确报错。
 _AIRSCRIPT_FILL_SNIPPET = """// 放入 AirScript 脚本，并在入口按 function 分发处增加：
 // if (fn === 'copyFillDown') return copyFillDown(argv);
 function copyFillDown(params) {
@@ -129,39 +129,206 @@ function copyFillDown(params) {
   var fromRow = Number(params.fromRow || 0);
   var count = Number(params.count || 0);
   var cols = params.columns || [];
+  var lookback = Number(params.lookback || 50);
+  if (lookback < 1) { lookback = 1; }
+  if (lookback > 500) { lookback = 500; }
   if (!fromRow || count <= 0 || !cols.length) {
     return { success: false, error: "copyFillDown 参数不完整" };
   }
-  var out = { success: true, filled: [], copied: [] };
+  var anchorCol = String(params.anchorColumn || "")
+    .replace(/[^A-Za-z]/g, "").toUpperCase();
+  var firstDst = fromRow + 1;
+  var lastDst = fromRow + count;
+  var startRow = Math.max(1, fromRow - lookback + 1);
+  var dataStart = Number(params.dataStartRow || 0);
+  if (dataStart < 1) { dataStart = 1; }
+  if (dataStart > fromRow) { dataStart = fromRow; }
+  var repair = !!params.repair;
+  var out = { success: true, filled: [], copied: [], missing: [],
+              srcRows: {}, repaired: {} };
+
+  function cellFormula(addr) {
+    try {
+      var f = sheet.Range(addr).Formula;
+      return f === null || f === undefined ? "" : String(f);
+    } catch (e) { return ""; }
+  }
+  function cellValue(addr) {
+    try {
+      var v = sheet.Range(addr).Value2;
+      return v === null || v === undefined ? "" : v;
+    } catch (e) { return ""; }
+  }
+  function hasContent(addr) {
+    if (cellFormula(addr) !== "") { return true; }
+    return String(cellValue(addr)) !== "";
+  }
+  function filledOk(col) {
+    // 首行和末行都要有内容，防止只写进了第一格
+    return hasContent(col + firstDst) && hasContent(col + lastDst);
+  }
+  function toList(v) {
+    if (v === null || v === undefined) { return []; }
+    if (!Array.isArray(v)) { return [v]; }
+    var arr = [];
+    for (var i = 0; i < v.length; i++) {
+      arr.push(Array.isArray(v[i]) ? v[i][0] : v[i]);
+    }
+    return arr;
+  }
+  // 兜底：从数据区开头向后找第一个非空公式，避免上方整段空白时无法填充
+  function firstNonEmptyFromFront(col, start, end) {
+    if (!end || start > end) { return 0; }
+    var fs = null, vs = null;
+    try { fs = sheet.Range(col + start + ":" + col + end).Formula; } catch (e) {}
+    try { vs = sheet.Range(col + start + ":" + col + end).Value2; } catch (e) {}
+    var fl = toList(fs), vl = toList(vs);
+    var n = Math.max(fl.length, vl.length);
+    for (var k = 0; k < n; k++) {
+      var f = fl[k]; f = f === null || f === undefined ? "" : String(f);
+      var v = vl[k];
+      if (f !== "" || (v !== null && v !== undefined && String(v) !== "")) {
+        return start + k;
+      }
+    }
+    return 0;
+  }
+  // 修复历史空白：只补空白段，已有公式/内容一律不动
+  function repairColumn(col) {
+    if (dataStart < 1 || dataStart >= fromRow) { return; }
+    var fs = null, vs = null;
+    try { fs = sheet.Range(col + dataStart + ":" + col + fromRow).Formula; } catch (e) {}
+    try { vs = sheet.Range(col + dataStart + ":" + col + fromRow).Value2; } catch (e) {}
+    if (!Array.isArray(fs) && !Array.isArray(vs)) { return; }
+    var fl = toList(fs), vl = toList(vs);
+    var n = Math.max(fl.length, vl.length);
+    if (n <= 0) { return; }
+    var runEnd = 0;
+    var fixed = 0;
+    for (var k = n; k >= -1; k--) {
+      var isBlank;
+      if (k >= 0) {
+        var f = fl[k]; f = f === null || f === undefined ? "" : String(f);
+        var v = vl[k];
+        isBlank = f === "" && (v === null || v === undefined || String(v) === "");
+      } else {
+        isBlank = false;
+      }
+      if (isBlank) {
+        if (!runEnd) { runEnd = k; }
+        continue;
+      }
+      if (!runEnd) { continue; }
+      var top = dataStart + k + 1;
+      var bottom = dataStart + runEnd;
+      var okFill = false;
+      if (k >= 0) {
+        try {
+          sheet.Range(col + (dataStart + k) + ":" + col + bottom).FillDown();
+          okFill = true;
+        } catch (e1) {}
+      } else if (bottom + 1 <= fromRow) {
+        try {
+          sheet.Range(col + (bottom + 1)).Copy(sheet.Range(col + top));
+          sheet.Range(col + top + ":" + col + bottom).FillDown();
+          okFill = true;
+        } catch (e2) {}
+      }
+      if (okFill) { fixed += bottom - top + 1; }
+      runEnd = 0;
+    }
+    if (fixed > 0) {
+      out.repaired[col] = (out.repaired[col] || 0) + fixed;
+    }
+  }
+
   for (var i = 0; i < cols.length; i++) {
     var col = String(cols[i] || "").replace(/[^A-Za-z]/g, "").toUpperCase();
     if (!col) { continue; }
-    var src = sheet.Range(col + fromRow);
-    var dst = sheet.Range(col + (fromRow + 1) + ":" + col + (fromRow + count));
-    var formula = "";
-    try { formula = src.Formula; } catch (e) {}
-    formula = formula === null || formula === undefined ? "" : String(formula);
-    if (formula && formula.charAt(0) === "=") {
-      // 公式：从上一行开始向下 FillDown，相对引用由 WPS 逐行调整
-      try {
-        var fillRange = sheet.Range(col + fromRow + ":" + col + (fromRow + count));
-        try { fillRange.FillDown(); }
-        catch (eFill) { src.AutoFill(fillRange); }
-        out.filled.push(col);
-        continue;
-      } catch (e1) {
-        // 公式接口不可用时退回整列复制
-      }
+
+    // 先修复历史空白（可选），再找模板：fromRow 被修复后可直接 FillDown
+    if (repair) { repairColumn(col); }
+
+    // 向上回溯：找最近一个非空单元格（公式或常量）当模板。
+    // 锚点列在中间出现空行时视为数据区分界，不再往上找。
+    var srcRow = 0;
+    for (var r = fromRow; r >= startRow; r--) {
+      if (anchorCol && r < fromRow && !hasContent(anchorCol + r)) { break; }
+      if (hasContent(col + r)) { srcRow = r; break; }
     }
-    // 非公式（或公式接口失败）：复制上一行的值与格式，保持原行为
+    // 兜底：回溯范围内没有模板时，从数据区开头向后找第一个非空
+    if (!srcRow) {
+      srcRow = firstNonEmptyFromFront(col, dataStart, fromRow);
+    }
+    if (!srcRow) {
+      out.missing.push(col);
+      continue;
+    }
+    out.srcRows[col] = srcRow;
+
+    var dst = sheet.Range(col + firstDst + ":" + col + lastDst);
+    var done = false;
+    var formula = cellFormula(col + srcRow);
+
+    if (formula && formula.charAt(0) === "=") {
+      // 1) 模板正好是上一行：直接 FillDown（与手工下拉一致）
+      if (srcRow === fromRow) {
+        try {
+          sheet.Range(col + fromRow + ":" + col + lastDst).FillDown();
+          if (filledOk(col)) { done = true; }
+        } catch (e1) {}
+      }
+      // 2) 跨空行：把模板复制到新增首行，再 FillDown
+      if (!done) {
+        try {
+          sheet.Range(col + srcRow).Copy(sheet.Range(col + firstDst));
+          sheet.Range(col + firstDst + ":" + col + lastDst).FillDown();
+          if (filledOk(col)) { done = true; }
+        } catch (e2) {}
+      }
+      // 3) 兜底：模板整段复制（WPS 会按目标行调整相对引用）
+      if (!done) {
+        try {
+          sheet.Range(col + srcRow).Copy(dst);
+          if (filledOk(col)) { done = true; }
+        } catch (e3) {}
+      }
+      if (done) {
+        out.filled.push(col);
+      } else {
+        out.success = false;
+        out.error = "列 " + col + " 公式写入失败（参考第 " + srcRow + " 行）";
+        break;
+      }
+      continue;
+    }
+
+    // 常量：整段复制保留格式，失败则逐格写值
     try {
-      src.Copy(dst);
+      sheet.Range(col + srcRow).Copy(dst);
+      if (filledOk(col)) { done = true; }
+    } catch (e4) {}
+    if (!done) {
+      try {
+        var v = cellValue(col + srcRow);
+        for (var rr = firstDst; rr <= lastDst; rr++) {
+          sheet.Range(col + rr).Value2 = v;
+        }
+        done = true;
+      } catch (e5) {}
+    }
+    if (done) {
       out.copied.push(col);
-    } catch (e2) {
+    } else {
       out.success = false;
-      out.error = "列 " + col + " 下拉填充失败：" + e2.message;
+      out.error = "列 " + col + " 内容写入失败（参考第 " + srcRow + " 行）";
       break;
     }
+  }
+  if (out.missing.length) {
+    out.success = false;
+    out.error = "列 " + out.missing.join("/") + " 往前 " + lookback +
+      " 行没有可参考的公式或内容";
   }
   return out;
 }
@@ -8771,6 +8938,22 @@ class MonitorTab(QWidget):
         fill_btns.addWidget(self.airsync_script_btn)
         fill_btns.addStretch(1)
         adl.addLayout(fill_btns)
+        fill_opts = QHBoxLayout()
+        fill_opts.addWidget(QLabel("向上回溯行数:"))
+        self.airsync_fill_lookback_spin = QSpinBox()
+        self.airsync_fill_lookback_spin.setRange(1, 500)
+        self.airsync_fill_lookback_spin.setValue(50)
+        self.airsync_fill_lookback_spin.setToolTip(
+            "上一行为空时最多向上找多少行；找到模板后按行调整相对引用。\n"
+            "回溯范围内找不到时，再从数据区开头向后兜底查找第一个公式。")
+        fill_opts.addWidget(self.airsync_fill_lookback_spin)
+        self.airsync_fill_repair_check = QCheckBox("修复历史空白")
+        self.airsync_fill_repair_check.setToolTip(
+            "勾选后，把目标列里历史空白的单元格按上方最近的公式补齐；\n"
+            "只补空白，不改动已有公式或内容。")
+        fill_opts.addWidget(self.airsync_fill_repair_check)
+        fill_opts.addStretch(1)
+        adl.addLayout(fill_opts)
         self._on_airsync_mapping_toggled(False)
         self._on_airsync_fill_toggled(False)
 
@@ -9166,6 +9349,8 @@ class MonitorTab(QWidget):
         self.airsync_mapping_check.toggled.connect(self._on_airsync_mapping_toggled)
         self.airsync_fill_check.stateChanged.connect(mark)
         self.airsync_fill_check.toggled.connect(self._on_airsync_fill_toggled)
+        self.airsync_fill_lookback_spin.valueChanged.connect(mark)
+        self.airsync_fill_repair_check.stateChanged.connect(mark)
         self.airsync_mapping_table.itemChanged.connect(lambda *a: mark())
         self.airsync_fill_table.itemChanged.connect(lambda *a: mark())
         self.airsync_map_add_btn.clicked.connect(
@@ -9689,6 +9874,8 @@ class MonitorTab(QWidget):
         self.airsync_fill_add_btn.setEnabled(on)
         self.airsync_fill_del_btn.setEnabled(on)
         self.airsync_script_btn.setEnabled(on)
+        self.airsync_fill_lookback_spin.setEnabled(on)
+        self.airsync_fill_repair_check.setEnabled(on)
 
     def _copy_airsync_fill_script(self):
         QApplication.clipboard().setText(_AIRSCRIPT_FILL_SNIPPET)
@@ -9798,6 +9985,10 @@ class MonitorTab(QWidget):
                 bool(getattr(task, "airsync_fill_enabled", False)))
             self._populate_airsync_fill_table(
                 getattr(task, "airsync_fill_columns", []) or [])
+            self.airsync_fill_lookback_spin.setValue(
+                max(1, int(getattr(task, "airsync_fill_lookback", 50) or 50)))
+            self.airsync_fill_repair_check.setChecked(
+                bool(getattr(task, "airsync_fill_repair", False)))
             self.airsync_detail.setVisible(task.airsync_enabled)
             self.wx_enabled_check.setChecked(getattr(task, "wx_enabled", True))
             self.wxwork_check.setChecked(task.wxwork_enabled)
@@ -9920,6 +10111,8 @@ class MonitorTab(QWidget):
         task.airsync_mappings = self._collect_airsync_mappings()
         task.airsync_fill_enabled = self.airsync_fill_check.isChecked()
         task.airsync_fill_columns = self._collect_airsync_fill_columns()
+        task.airsync_fill_lookback = self.airsync_fill_lookback_spin.value()
+        task.airsync_fill_repair = self.airsync_fill_repair_check.isChecked()
         if task.airsync_mapping_enabled:
             targets = [m["target"].upper() for m in task.airsync_mappings]
             dup = sorted({t for t in targets if targets.count(t) > 1})
@@ -10094,6 +10287,8 @@ class MonitorTab(QWidget):
             self._populate_airsync_mapping_table([])
             self.airsync_fill_check.setChecked(False)
             self._populate_airsync_fill_table([])
+            self.airsync_fill_lookback_spin.setValue(50)
+            self.airsync_fill_repair_check.setChecked(False)
             self.airsync_detail.setVisible(False)
             self.wx_enabled_check.setChecked(True)
             self.wxwork_check.setChecked(False)
