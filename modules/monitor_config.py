@@ -177,6 +177,45 @@ def _new_task_id() -> str:
     return datetime.now().strftime("mon_%Y%m%d%H%M%S%f")
 
 
+def normalize_sort_rules(value) -> List[Dict[str, str]]:
+    """规范化多条件排序：[{column, order}]，去空、按列名去重（保留先出现的）。"""
+    result: List[Dict[str, str]] = []
+    seen = set()
+    if not isinstance(value, list):
+        return result
+    for item in value:
+        column = order = ""
+        if isinstance(item, dict):
+            column = str(item.get("column") or "").strip()
+            order = str(item.get("order") or "").strip().lower()
+        elif isinstance(item, (list, tuple)) and len(item) >= 1:
+            column = str(item[0] or "").strip()
+            if len(item) >= 2:
+                order = str(item[1] or "").strip().lower()
+        if not column:
+            continue
+        if order not in ("asc", "desc"):
+            order = "asc"
+        key = column.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append({"column": column, "order": order})
+    return result
+
+
+def _parse_sort_rules(data: Dict) -> List[Dict[str, str]]:
+    """读取多条件排序；旧配置只有 sort_column/sort_order 时自动迁移成一条。"""
+    rules = normalize_sort_rules(data.get("sort_rules"))
+    if rules:
+        return rules
+    column = str(data.get("sort_column") or "").strip()
+    if not column:
+        return []
+    order = str(data.get("sort_order") or "asc").strip().lower()
+    return [{"column": column, "order": order if order in ("asc", "desc") else "asc"}]
+
+
 def _normalize_mappings(value) -> List[Dict[str, str]]:
     """规范化列映射列表：[{target, source}]，去空、按目标列去重。"""
     result: List[Dict[str, str]] = []
@@ -276,6 +315,8 @@ class MonitorTask:
     sort_enabled: bool = False
     sort_column: str = ""
     sort_order: str = "asc"
+    # 多条件排序：[{column, order}] 逐级比较；为空时回退上面的单列字段（兼容旧配置）
+    sort_rules: List[Dict[str, str]] = field(default_factory=list)
     # 指定区域截图（仅「关闭对比」模式生效）：勾选后图片内容改为截取 sheet 指定区域
     snapshot_enabled: bool = False
     snapshot_range: str = ""  # 如 "A1:F20"；留空 = 整表已用区域
@@ -431,6 +472,7 @@ class MonitorTask:
             extract_columns=_split_list(data.get("extract_columns")),
             sort_enabled=_b("sort_enabled", False),
             sort_column=_s("sort_column"),
+            sort_rules=_parse_sort_rules(data),
             sort_order=(
                 _s("sort_order", "asc").lower()
                 if _s("sort_order", "asc").lower() in ("asc", "desc")

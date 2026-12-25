@@ -55,6 +55,7 @@ from modules.monitor_config import (
     MonitorManager,
     MonitorTask,
     carry_file_baseline_ts,
+    normalize_sort_rules,
 )
 from modules.monitor_worker import MonitorWorker
 from modules import wps_cloud
@@ -9068,30 +9069,40 @@ class MonitorTab(QWidget):
         col_layout.addWidget(self.extract_cols_list)
         self._add_col_input_row(col_layout, self.extract_cols_list)
 
-        # 可选排序：清洗后的行先按该列排序，再统一生成文字/图片/表格文件/智能表格。
+        # 可选排序（支持多条件）：清洗后的行按条件逐级排序，再统一生成文字/图片/表格文件/智能表格。
         sort_row = QHBoxLayout()
         self.monitor_sort_check = QCheckBox("按列排序输出")
         self.monitor_sort_check.setToolTip(
-            "勾选后，本轮新增行先按所选列排序，再写入文字、图片、表格文件和智能表格。\n"
+            "勾选后，本轮新增行先按下方排序条件逐级排序，再写入文字、图片、表格文件和智能表格。\n"
+            "先按第一行条件排序，值相同时再按第二行，依此类推。\n"
             "时间列按日期时间比较，数字列按数值比较，其余按文本比较。")
-        sort_row.addWidget(self.monitor_sort_check)
-        sort_row.addWidget(QLabel("排序列:"))
-        self.monitor_sort_column_combo = QComboBox()
-        self.monitor_sort_column_combo.setEditable(True)
-        self.monitor_sort_column_combo.setInsertPolicy(
-            QComboBox.InsertPolicy.NoInsert)
-        self.monitor_sort_column_combo.setPlaceholderText("输入或选择列名…")
-        self.monitor_sort_column_combo.setEnabled(False)
-        sort_row.addWidget(self.monitor_sort_column_combo, 1)
-        self.monitor_sort_order_combo = QComboBox()
-        self.monitor_sort_order_combo.addItem("升序", "asc")
-        self.monitor_sort_order_combo.addItem("降序", "desc")
-        self.monitor_sort_order_combo.setEnabled(False)
-        sort_row.addWidget(self.monitor_sort_order_combo)
+        sort_row.addWidget(self.monitor_sort_check, 1)
+        self.monitor_sort_add_btn = QPushButton("＋添加条件")
+        self.monitor_sort_add_btn.setEnabled(False)
+        self.monitor_sort_del_btn = QPushButton("−删除选中")
+        self.monitor_sort_del_btn.setEnabled(False)
+        sort_row.addWidget(self.monitor_sort_add_btn)
+        sort_row.addWidget(self.monitor_sort_del_btn)
         col_layout.addLayout(sort_row)
-        self.monitor_sort_check.toggled.connect(
-            lambda on: (self.monitor_sort_column_combo.setEnabled(on),
-                        self.monitor_sort_order_combo.setEnabled(on)))
+
+        self.monitor_sort_table = QTableWidget(0, 2)
+        self.monitor_sort_table.setHorizontalHeaderLabels(["排序列", "方向"])
+        self.monitor_sort_table.verticalHeader().setVisible(False)
+        self.monitor_sort_table.setMinimumHeight(84)
+        self.monitor_sort_table.setMaximumHeight(140)
+        self.monitor_sort_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows)
+        self.monitor_sort_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers)
+        _sh = self.monitor_sort_table.horizontalHeader()
+        _sh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        _sh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.monitor_sort_table.setEnabled(False)
+        col_layout.addWidget(self.monitor_sort_table)
+
+        self.monitor_sort_check.toggled.connect(self._on_sort_toggled)
+        self.monitor_sort_add_btn.clicked.connect(lambda: self._add_sort_row())
+        self.monitor_sort_del_btn.clicked.connect(self._del_sort_rows)
 
         col_layout.addWidget(QLabel("对比列（决定「新增」依据；留空 = 比对全部列）:"))
         self.compare_cols_list = QListWidget()
@@ -9371,8 +9382,6 @@ class MonitorTab(QWidget):
         self.remark_edit.textChanged.connect(mark)
         self.monitor_agent_api_check.stateChanged.connect(mark)
         self.monitor_sort_check.stateChanged.connect(mark)
-        self.monitor_sort_column_combo.currentTextChanged.connect(mark)
-        self.monitor_sort_order_combo.currentIndexChanged.connect(mark)
         self.include_subdir_check.stateChanged.connect(mark)
         self.strip_space_check.stateChanged.connect(mark)
         self.drop_empty_check.stateChanged.connect(mark)
@@ -9664,14 +9673,7 @@ class MonitorTab(QWidget):
                         combo.addItem(str(h))
                         seen.add(str(h))
             # 排序列下拉候选同样回填表头
-            sort_seen = set(
-                self.monitor_sort_column_combo.itemText(i)
-                for i in range(self.monitor_sort_column_combo.count()))
-            for h in headers:
-                hs = str(h).strip()
-                if hs and hs not in sort_seen:
-                    self.monitor_sort_column_combo.addItem(hs)
-                    sort_seen.add(hs)
+            self._refresh_sort_column_choices()
             self._refresh_airsync_source_choices()
             self.filter_column_loaded = True
             if self._sheet_combo_value(self.sheet_combo):
@@ -9885,6 +9887,84 @@ class MonitorTab(QWidget):
             "请粘贴到 WPS AirScript 脚本，并在入口按 function 分发处加入：\n"
             "if (fn === 'copyFillDown') return copyFillDown(argv);")
 
+    # -------------------- 多条件排序 --------------------
+    def _sort_column_combo(self, current: str = "") -> QComboBox:
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        combo.addItem("")
+        for h in self._current_headers():
+            combo.addItem(h)
+        combo.setCurrentText(str(current or ""))
+        combo.currentTextChanged.connect(self._mark_form_dirty)
+        return combo
+
+    def _sort_order_combo(self, order: str = "asc") -> QComboBox:
+        combo = QComboBox()
+        combo.addItem("升序", "asc")
+        combo.addItem("降序", "desc")
+        idx = combo.findData(str(order or "asc"))
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+        combo.currentIndexChanged.connect(self._mark_form_dirty)
+        return combo
+
+    def _add_sort_row(self, column: str = "", order: str = "asc"):
+        row = self.monitor_sort_table.rowCount()
+        self.monitor_sort_table.insertRow(row)
+        self.monitor_sort_table.setCellWidget(
+            row, 0, self._sort_column_combo(column))
+        self.monitor_sort_table.setCellWidget(
+            row, 1, self._sort_order_combo(order))
+
+    def _del_sort_rows(self):
+        rows = sorted(
+            {i.row() for i in self.monitor_sort_table.selectedIndexes()},
+            reverse=True)
+        for r in rows:
+            self.monitor_sort_table.removeRow(r)
+        self._mark_form_dirty()
+
+    def _refresh_sort_column_choices(self):
+        """表头读取后刷新排序表里的列下拉（保留用户已填内容）。"""
+        headers = self._current_headers()
+        for r in range(self.monitor_sort_table.rowCount()):
+            combo = self.monitor_sort_table.cellWidget(r, 0)
+            if not isinstance(combo, QComboBox):
+                continue
+            current = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("")
+            for h in headers:
+                combo.addItem(h)
+            combo.setCurrentText(current)
+            combo.blockSignals(False)
+
+    def _collect_sort_rules(self) -> List[dict]:
+        result = []
+        for r in range(self.monitor_sort_table.rowCount()):
+            combo = self.monitor_sort_table.cellWidget(r, 0)
+            order_combo = self.monitor_sort_table.cellWidget(r, 1)
+            column = (combo.currentText().strip()
+                      if isinstance(combo, QComboBox) else "")
+            if not column:
+                continue
+            order = (order_combo.currentData()
+                     if isinstance(order_combo, QComboBox) else "asc") or "asc"
+            result.append({"column": column, "order": order})
+        return normalize_sort_rules(result)
+
+    def _populate_sort_rows(self, rules):
+        self.monitor_sort_table.setRowCount(0)
+        for rule in (rules or []):
+            self._add_sort_row(
+                str(rule.get("column") or ""), str(rule.get("order") or "asc"))
+
+    def _on_sort_toggled(self, on: bool):
+        self.monitor_sort_table.setEnabled(on)
+        self.monitor_sort_add_btn.setEnabled(on)
+        self.monitor_sort_del_btn.setEnabled(on)
+
     def _build_clean_rules(self, cols) -> List:
         from modules.monitor_config import CleanRule
 
@@ -9958,16 +10038,18 @@ class MonitorTab(QWidget):
             self.remark_edit.setText(task.remark_text)
             self.monitor_sort_check.setChecked(
                 bool(getattr(task, "sort_enabled", False)))
-            self.monitor_sort_column_combo.setCurrentText(
-                str(getattr(task, "sort_column", "") or ""))
-            _idx_sort = self.monitor_sort_order_combo.findData(
-                str(getattr(task, "sort_order", "asc") or "asc"))
-            self.monitor_sort_order_combo.setCurrentIndex(
-                _idx_sort if _idx_sort >= 0 else 0)
-            self.monitor_sort_column_combo.setEnabled(
-                self.monitor_sort_check.isChecked())
-            self.monitor_sort_order_combo.setEnabled(
-                self.monitor_sort_check.isChecked())
+            _sort_rules = normalize_sort_rules(
+                getattr(task, "sort_rules", None))
+            if not _sort_rules:
+                # 兼容旧任务：单列字段迁移成一条规则
+                _legacy_col = str(getattr(task, "sort_column", "") or "").strip()
+                if _legacy_col:
+                    _sort_rules = [{
+                        "column": _legacy_col,
+                        "order": str(getattr(task, "sort_order", "asc") or "asc"),
+                    }]
+            self._populate_sort_rows(_sort_rules)
+            self._on_sort_toggled(self.monitor_sort_check.isChecked())
             idx_order = self.send_order_combo.findData(
                 getattr(task, "send_order", None))
             self.send_order_combo.setCurrentIndex(idx_order if idx_order >= 0 else 0)
@@ -10097,8 +10179,11 @@ class MonitorTab(QWidget):
         task.text_detail = self.text_detail_check.isChecked()
         task.remark_text = self.remark_edit.text().strip()
         task.sort_enabled = self.monitor_sort_check.isChecked()
-        task.sort_column = self.monitor_sort_column_combo.currentText().strip()
-        task.sort_order = self.monitor_sort_order_combo.currentData() or "asc"
+        _sort_rules = self._collect_sort_rules()
+        task.sort_rules = _sort_rules
+        # 同步旧字段，保证旧版本/旧配置读取时仍能拿到第一条件
+        task.sort_column = _sort_rules[0]["column"] if _sort_rules else ""
+        task.sort_order = _sort_rules[0]["order"] if _sort_rules else "asc"
         task.send_order = list(
             self.send_order_combo.currentData() or ["text", "image", "attachment"])
         task.airsync_enabled = self.airsync_check.isChecked()
@@ -10274,8 +10359,7 @@ class MonitorTab(QWidget):
             self.text_detail_check.setChecked(True)
             self.remark_edit.clear()
             self.monitor_sort_check.setChecked(False)
-            self.monitor_sort_column_combo.setCurrentText("")
-            self.monitor_sort_order_combo.setCurrentIndex(0)
+            self._populate_sort_rows([])
             self.send_order_combo.setCurrentIndex(0)
             self.airsync_check.setChecked(False)
             self.airsync_webhook_edit.clear()

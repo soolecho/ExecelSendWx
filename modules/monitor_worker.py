@@ -30,6 +30,7 @@ from .monitor_config import (
     MonitorTask,
     _now_in_window,
     normalize_at_attach,
+    normalize_sort_rules,
     should_mention,
 )
 from .profile_runner import _split_rm_values
@@ -141,17 +142,39 @@ def _sort_key(value):
         return (1, text.lower())
 
 
-def _sort_rows(rows, headers, column: str, order: str):
-    """按指定列排序二维行；列不存在返回 None，调用方保留原顺序。"""
-    idx = _find_column(headers, column)
-    if idx is None:
-        return None
-    reverse = str(order or "asc").lower() == "desc"
-    return sorted(
-        rows,
-        key=lambda r: _sort_key(r[idx] if idx < len(r) else ""),
-        reverse=reverse,
-    )
+def _sort_rows_multi(rows, headers, rules):
+    """多条件排序：按 rules 顺序逐级比较（先按第一条件，再按第二条件…）。
+
+    实现为稳定排序：从最后一个条件往前依次排序，最终第一条件优先。
+    任一列不存在时返回 (None, 缺失列名)，调用方保留原顺序。
+    """
+    resolved = []
+    for rule in rules:
+        column = str(rule.get("column") or "").strip()
+        idx = _find_column(headers, column)
+        if idx is None:
+            return None, column
+        resolved.append(
+            (idx, str(rule.get("order") or "asc").lower() == "desc"))
+    out = list(rows)
+    for idx, reverse in reversed(resolved):
+        out = sorted(
+            out,
+            key=lambda r: _sort_key(r[idx] if idx < len(r) else ""),
+            reverse=reverse,
+        )
+    return out, ""
+
+
+def _format_sort_rules(rules) -> str:
+    """把排序规则转成日志文案，如「告警发生时间↑、小区名称↑」。"""
+    parts = []
+    for rule in rules:
+        col = str(rule.get("column") or "").strip()
+        if not col:
+            continue
+        parts.append(f"{col}{'↓' if str(rule.get('order') or 'asc').lower() == 'desc' else '↑'}")
+    return "、".join(parts)
 
 
 def _unique_column_values(headers, rows, name: str):
@@ -452,19 +475,27 @@ class MonitorWorker(QThread):
             self._advance_baseline(task, fp, headers, rows, key_columns)
             return None
 
-        # 可选排序：清洗后的行先按指定列排序，再统一生成文字/图片/文件/智能表格，
+        # 可选排序：清洗后的行先按排序条件逐级排序，再统一生成文字/图片/文件/智能表格，
         # 保证各出口顺序一致。时间列按日期时间比较，数字列按数值比较。
-        sort_col = (getattr(task, "sort_column", "") or "").strip()
-        if getattr(task, "sort_enabled", False) and sort_col and len(clean_rows) > 1:
-            sort_order = str(getattr(task, "sort_order", "asc") or "asc").lower()
-            sorted_rows = _sort_rows(clean_rows, headers, sort_col, sort_order)
+        sort_rules = normalize_sort_rules(getattr(task, "sort_rules", None))
+        if not sort_rules:
+            # 兼容未迁移的旧对象：只有单列字段时临时转成一条规则
+            _col = str(getattr(task, "sort_column", "") or "").strip()
+            if _col:
+                sort_rules = [{
+                    "column": _col,
+                    "order": str(getattr(task, "sort_order", "asc") or "asc").lower(),
+                }]
+        if getattr(task, "sort_enabled", False) and sort_rules and len(clean_rows) > 1:
+            sorted_rows, missing_col = _sort_rows_multi(clean_rows, headers, sort_rules)
             if sorted_rows is None:
-                self.emit(f"{log_prefix} 任务「{task.name}」排序列「{sort_col}」不存在，本轮不排序")
+                self.emit(
+                    f"{log_prefix} 任务「{task.name}」排序列「{missing_col}」不存在，本轮不排序")
             else:
                 clean_rows = sorted_rows
                 self.emit(
-                    f"{log_prefix} 任务「{task.name}」已按「{sort_col}」"
-                    f"{'降序' if sort_order == 'desc' else '升序'}排序（{len(clean_rows)} 行）")
+                    f"{log_prefix} 任务「{task.name}」已按 {_format_sort_rules(sort_rules)} "
+                    f"排序（{len(clean_rows)} 行）")
 
         # 推送/生成基于清洗后的行 + 指定的提取列；文字说明基于裁剪后的结果
         view_headers, view_rows = monitor_engine.extract_columns_by(
