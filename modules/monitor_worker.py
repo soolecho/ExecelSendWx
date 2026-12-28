@@ -166,6 +166,30 @@ def _sort_rows_multi(rows, headers, rules):
     return out, ""
 
 
+def _resolve_mapping_values(src: str, header_index: dict, rows, remark_text: str):
+    """解析一条列映射的来源，返回 (每行值列表, 是否成功)。
+
+    支持三种写法：
+    - 固定值：`固定:文案` / `固定值:文案` / `=文案`，所有行写同一段文字；
+    - `@备注` / `@备注列`：引用「备注列」配置的文案；
+    - 普通列名：按原始数据表表头取值（精确优先，其次忽略大小写）。
+    固定值与备注都支持 {{date}}、{{time}} 等占位符。
+    """
+    for prefix in ("固定值:", "固定:", "="):
+        if src.startswith(prefix):
+            text = _render_placeholders(src[len(prefix):]).strip()
+            return [text] * len(rows), True
+    if src in ("@备注", "@备注列"):
+        text = _render_placeholders(str(remark_text or "")).strip()
+        return [text] * len(rows), True
+    idx = header_index.get(src)
+    if idx is None:
+        idx = header_index.get(src.casefold())
+    if idx is None:
+        return None, False
+    return [(row[idx] if idx < len(row) else "") for row in rows], True
+
+
 def _format_sort_rules(rules) -> str:
     """把排序规则转成日志文案，如「告警发生时间↑、小区名称↑」。"""
     parts = []
@@ -661,16 +685,11 @@ class MonitorWorker(QThread):
                         tgt = str(m.get("target") or "").strip()
                         if not src or not tgt:
                             continue
-                        idx = header_index.get(src)
-                        if idx is None:
-                            idx = header_index.get(src.casefold())
-                        if idx is None:
+                        values, ok = _resolve_mapping_values(
+                            src, header_index, pending_clean, remark)
+                        if not ok:
                             missing.append(src)
                             continue
-                        values = [
-                            (row[idx] if idx < len(row) else "")
-                            for row in pending_clean
-                        ]
                         mapped_columns.append((tgt, values))
                     if missing:
                         airsync_failed = True

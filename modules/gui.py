@@ -8890,10 +8890,13 @@ class MonitorTab(QWidget):
         adl.addLayout(row_col)
 
         # 列映射写入：逐列指定「目标列 ← 来源列」，未配置的列不触碰
+        self._airsync_target_headers: List[str] = []
         self.airsync_mapping_check = QCheckBox("列映射写入（按目标列指定来源列）")
         self.airsync_mapping_check.setToolTip(
-            "勾选后按下方映射逐列写入，不再使用起始列/列数。\n"
-            "目标列支持 A、B、1、2 或目标表表头名称；来源列可选原始数据表任意列。")
+            "勾选后按下方映射逐列写入，不再使用起始列/列数（起始列只用于定位最后一行）。\n"
+            "目标列支持 A、B、1、2 或目标表表头名称；来源列可选原始数据表任意列。\n"
+            "来源列也可填固定值：固定:已处理 / 固定值:待跟进 / =已完成，所有行写同一段文字；\n"
+            "填 @备注 则引用「备注列」里的文案；固定值支持 {{date}}、{{time}} 等占位符。")
         adl.addWidget(self.airsync_mapping_check)
         self.airsync_mapping_table = QTableWidget(0, 2)
         self.airsync_mapping_table.setHorizontalHeaderLabels(["目标列", "来源列"])
@@ -8907,8 +8910,13 @@ class MonitorTab(QWidget):
         map_btns = QHBoxLayout()
         self.airsync_map_add_btn = QPushButton("添加映射")
         self.airsync_map_del_btn = QPushButton("删除选中")
+        self.airsync_headers_btn = QPushButton("读取目标表表头")
+        self.airsync_headers_btn.setToolTip(
+            "按上方 Webhook / 令牌 / 目标Sheet 读取在线表表头，填入目标列候选；\n"
+            "映射表为空时会按表头自动建行，之后只需选择来源列。")
         map_btns.addWidget(self.airsync_map_add_btn)
         map_btns.addWidget(self.airsync_map_del_btn)
+        map_btns.addWidget(self.airsync_headers_btn)
         map_btns.addStretch(1)
         adl.addLayout(map_btns)
 
@@ -9367,6 +9375,8 @@ class MonitorTab(QWidget):
         self.airsync_map_add_btn.clicked.connect(
             lambda: (self._airsync_add_mapping_row(), mark()))
         self.airsync_map_del_btn.clicked.connect(self._airsync_del_mapping_rows)
+        self.airsync_headers_btn.clicked.connect(
+            self._read_airsync_target_headers)
         self.airsync_fill_add_btn.clicked.connect(
             lambda: (self._airsync_add_fill_row(), mark()))
         self.airsync_fill_del_btn.clicked.connect(self._airsync_del_fill_rows)
@@ -9782,6 +9792,10 @@ class MonitorTab(QWidget):
     def _airsync_source_combo(self, current: str = "") -> QComboBox:
         combo = QComboBox()
         combo.setEditable(True)
+        combo.setToolTip(
+            "选择原始数据表列名；也可直接输入固定值：\n"
+            "固定:已处理 / 固定值:待跟进 / =已完成（所有行写同一段文字）\n"
+            "@备注 表示引用「备注列」配置的文案；支持 {{date}}、{{time}} 等占位符。")
         combo.addItem("")
         for h in self._current_headers():
             combo.addItem(h)
@@ -9789,10 +9803,25 @@ class MonitorTab(QWidget):
         combo.currentTextChanged.connect(self._mark_form_dirty)
         return combo
 
+    def _airsync_target_combo(self, current: str = "") -> QComboBox:
+        """目标列下拉：候选为读取到的目标表表头，也可手工输入列字母/列号。"""
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.addItem("")
+        for h in self._airsync_target_headers:
+            combo.addItem(h)
+        combo.setCurrentText(str(current or ""))
+        combo.setToolTip(
+            "选择目标表表头名称；也可直接输入列字母 A/B 或列号 1/2。\n"
+            "点下方「读取目标表表头」可自动拉取候选并列。")
+        combo.currentTextChanged.connect(self._mark_form_dirty)
+        return combo
+
     def _airsync_add_mapping_row(self, target: str = "", source: str = ""):
         row = self.airsync_mapping_table.rowCount()
         self.airsync_mapping_table.insertRow(row)
-        self.airsync_mapping_table.setItem(row, 0, QTableWidgetItem(str(target or "")))
+        self.airsync_mapping_table.setCellWidget(
+            row, 0, self._airsync_target_combo(target))
         self.airsync_mapping_table.setCellWidget(row, 1, self._airsync_source_combo(source))
 
     def _airsync_del_mapping_rows(self):
@@ -9832,11 +9861,68 @@ class MonitorTab(QWidget):
             combo.setCurrentText(current)
             combo.blockSignals(False)
 
+    def _refresh_airsync_target_choices(self):
+        """目标表表头读取后刷新映射表目标列下拉（保留用户已填内容）。"""
+        headers = self._airsync_target_headers
+        for r in range(self.airsync_mapping_table.rowCount()):
+            combo = self.airsync_mapping_table.cellWidget(r, 0)
+            if not isinstance(combo, QComboBox):
+                continue
+            current = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("")
+            for h in headers:
+                combo.addItem(h)
+            combo.setCurrentText(current)
+            combo.blockSignals(False)
+
+    def _read_airsync_target_headers(self):
+        """读取在线智能表格的目标表表头，填入目标列候选；空表按表头自动建行。"""
+        from modules import monitor_engine
+        webhook = self.airsync_webhook_edit.text().strip()
+        token = self.airsync_token_edit.text().strip()
+        sheet = self.airsync_sheet_edit.text().strip()
+        if not webhook or not token:
+            QMessageBox.warning(
+                self, "读取目标表表头",
+                "请先填写 AirScript Webhook 地址和 AirScript 令牌。")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            headers, _start_row = monitor_engine.airsync_read_target_headers(
+                webhook, token, sheet)
+        except Exception as exc:
+            QMessageBox.warning(self, "读取目标表表头失败", str(exc))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not headers:
+            QMessageBox.warning(
+                self, "读取目标表表头",
+                "目标表首行没有读到表头，请检查目标 Sheet 名称是否正确。")
+            return
+        self._airsync_target_headers = headers
+        self._refresh_airsync_target_choices()
+        if self.airsync_mapping_table.rowCount() == 0:
+            for h in headers:
+                self._airsync_add_mapping_row(h, "")
+            self._mark_form_dirty()
+        preview = "、".join(headers[:12]) + ("…" if len(headers) > 12 else "")
+        QMessageBox.information(
+            self, "读取成功",
+            f"目标表共 {len(headers)} 列：{preview}\n"
+            "已填入映射表目标列候选，接下来选择对应的来源列即可。")
+
     def _collect_airsync_mappings(self) -> List[dict]:
         result = []
         for r in range(self.airsync_mapping_table.rowCount()):
-            item = self.airsync_mapping_table.item(r, 0)
-            target = (item.text() if item else "").strip()
+            widget = self.airsync_mapping_table.cellWidget(r, 0)
+            if isinstance(widget, QComboBox):
+                target = widget.currentText().strip()
+            else:
+                item = self.airsync_mapping_table.item(r, 0)
+                target = (item.text() if item else "").strip()
             combo = self.airsync_mapping_table.cellWidget(r, 1)
             source = combo.currentText().strip() if isinstance(combo, QComboBox) else ""
             if target and source:

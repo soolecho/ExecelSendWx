@@ -853,6 +853,69 @@ def expand_fill_columns(specs: List[str]) -> List[str]:
     return result
 
 
+def airsync_read_target_headers(
+    webhook: str,
+    token: str,
+    sheet: str = "",
+    timeout: int = 15,
+) -> Tuple[List[str], int]:
+    """读取目标智能表格的表头行，返回 (表头列表, 表头所在行号)。
+
+    表头为空或重复的列会被跳过；失败抛异常（带可读原因），由调用方提示。
+    供界面「读取目标表表头」按钮使用，避免手工输入目标列。
+    """
+    import requests
+
+    wh = str(webhook or "").strip()
+    tk = str(token or "").strip()
+    if not wh or not tk:
+        raise ValueError("请先填写 AirScript Webhook 和脚本令牌")
+
+    def _call(payload: dict) -> dict:
+        resp = requests.post(
+            wh,
+            json={"Context": {"argv": payload}},
+            headers={"AirScript-Token": tk,
+                     "Content-Type": "application/json"},
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        if body.get("error"):
+            raise ValueError(str(body["error"]))
+        return body
+
+    body0 = _call({"function": "getUsedRangeData", "isGetData": False,
+                   "thisSheetName": sheet or ""})
+    result0 = body0.get("data", {}).get("result") or []
+    item0 = result0[0] if (isinstance(result0, list) and result0) else None
+    d0 = item0.get("data") if isinstance(item0, dict) else None
+    if not (isinstance(d0, list) and len(d0) >= 4):
+        raise ValueError("无法读取目标表已用区域，请检查 Webhook/令牌/Sheet 名称")
+    start_row = int(d0[0])
+    used_cols = int(d0[3])
+    if used_cols <= 0:
+        return [], start_row
+
+    addr = f"A{start_row}:{_col_letter(used_cols)}{start_row}"
+    body1 = _call({"function": "getRangeValues", "address": addr,
+                   "thisSheetName": sheet or ""})
+    res1 = body1.get("data", {}).get("result")
+    vals = []
+    if isinstance(res1, list) and res1 and isinstance(res1[0], dict):
+        vals = res1[0].get("values") or []
+    row_vals = vals[0] if vals and isinstance(vals[0], list) else (vals or [])
+    headers: List[str] = []
+    seen = set()
+    for v in row_vals:
+        name = str(v or "").strip()
+        key = name.casefold()
+        if name and key not in seen:
+            seen.add(key)
+            headers.append(name)
+    return headers, start_row
+
+
 def airsync_append_mapped(
     webhook: str,
     token: str,
