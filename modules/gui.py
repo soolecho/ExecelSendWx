@@ -9251,6 +9251,32 @@ class MonitorTab(QWidget):
         self.active_window_check.toggled.connect(self.active_end_edit.setEnabled)
         time_layout.addLayout(time_row)
 
+        # 消息发送时间段：只限制发微信/企业微信/Agent，时段外照常扫描并写表。
+        # 未勾选/空 = 全天发送，老任务行为不变。
+        send_row = QHBoxLayout()
+        self.send_window_check = QCheckBox("仅在此时间段发消息")
+        self.send_window_check.setToolTip(
+            "勾选后只有该时间段内才发微信/企业微信/Agent 消息；\n"
+            "时段外仍然扫描数据并写入智能表格，只是不发消息。\n"
+            "未勾选 = 全天发送（老任务保持原行为）")
+        send_row.addWidget(self.send_window_check)
+        send_row.addWidget(QLabel("发送起:"))
+        self.send_start_edit = QTimeEdit()
+        self.send_start_edit.setDisplayFormat("HH:mm")
+        self.send_start_edit.setTime(QTime(8, 0))
+        send_row.addWidget(self.send_start_edit)
+        send_row.addWidget(QLabel("止:"))
+        self.send_end_edit = QTimeEdit()
+        self.send_end_edit.setDisplayFormat("HH:mm")
+        self.send_end_edit.setTime(QTime(22, 0))
+        self.send_end_edit.setToolTip("起止相同 = 全天发送；支持跨夜，如 22:00-07:00")
+        send_row.addWidget(self.send_end_edit)
+        self.send_start_edit.setEnabled(False)
+        self.send_end_edit.setEnabled(False)
+        self.send_window_check.toggled.connect(self.send_start_edit.setEnabled)
+        self.send_window_check.toggled.connect(self.send_end_edit.setEnabled)
+        time_layout.addLayout(send_row)
+
         right_layout.addWidget(time_group)
 
         # 6. 保存 + 停止轮询
@@ -9432,6 +9458,9 @@ class MonitorTab(QWidget):
         self.active_window_check.stateChanged.connect(mark)
         self.active_start_edit.timeChanged.connect(mark)
         self.active_end_edit.timeChanged.connect(mark)
+        self.send_window_check.stateChanged.connect(mark)
+        self.send_start_edit.timeChanged.connect(mark)
+        self.send_end_edit.timeChanged.connect(mark)
 
     def _mark_form_dirty(self, *_args):
         """表单项被用户改动：置脏并自动展开「保存」栏（程序填充阶段忽略）。"""
@@ -10338,6 +10367,17 @@ class MonitorTab(QWidget):
             if task.active_end:
                 self.active_end_edit.setTime(
                     QTime.fromString(task.active_end, "HH:mm"))
+            has_send_win = bool(
+                getattr(task, "send_start", "") and getattr(task, "send_end", ""))
+            self.send_window_check.setChecked(has_send_win)
+            self.send_start_edit.setEnabled(has_send_win)
+            self.send_end_edit.setEnabled(has_send_win)
+            if getattr(task, "send_start", ""):
+                self.send_start_edit.setTime(
+                    QTime.fromString(task.send_start, "HH:mm"))
+            if getattr(task, "send_end", ""):
+                self.send_end_edit.setTime(
+                    QTime.fromString(task.send_end, "HH:mm"))
             self._sync_time_window(self.repeat_mode_combo.currentIndex())
             self._refresh_snapshot_hint()
         finally:
@@ -10442,6 +10482,12 @@ class MonitorTab(QWidget):
         else:
             task.active_start = ""
             task.active_end = ""
+        if self.send_window_check.isChecked():
+            task.send_start = self.send_start_edit.time().toString("HH:mm")
+            task.send_end = self.send_end_edit.time().toString("HH:mm")
+        else:
+            task.send_start = ""
+            task.send_end = ""
 
         # 编辑已有任务时，保留历史 baseline/seen_files，避免重复推送。
         # 必须从磁盘读最新值：worker 轮询推进基线后只落盘，GUI 内存 self.tasks
@@ -10610,6 +10656,11 @@ class MonitorTab(QWidget):
             self.active_end_edit.setTime(QTime(22, 0))
             self.active_start_edit.setEnabled(False)
             self.active_end_edit.setEnabled(False)
+            self.send_window_check.setChecked(False)
+            self.send_start_edit.setTime(QTime(8, 0))
+            self.send_end_edit.setTime(QTime(22, 0))
+            self.send_start_edit.setEnabled(False)
+            self.send_end_edit.setEnabled(False)
             self._sync_time_window(0)
             self._refresh_snapshot_hint()
         finally:

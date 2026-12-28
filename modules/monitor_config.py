@@ -349,6 +349,11 @@ class MonitorTask:
     # 每天运行时间段（HH:MM，起:止）。空=全天；支持跨夜如 22:00-07:00。
     active_start: str = ""
     active_end: str = ""
+    # 消息发送时间段（HH:MM，起:止）：只限制发微信/企业微信/Agent，
+    # 时段外照常扫描并写入智能表格，只是不发消息。空=全天发送（兼容旧配置）；
+    # 起止相同=全天；支持跨夜如 22:00-07:00。
+    send_start: str = ""
+    send_end: str = ""
     # 写入智能表格（AirScript webhook，独立可选出口）：把清洗/提取后的行"去掉首行标题"
     # 追加写入自己拥有的金山智能表格指定 sheet 的指定列，从最后一个非空行往下逐行写入。
     # 凭证使用 AirScript-Token（webhook 请求头），与现有 wps_sid 读取链路完全独立。
@@ -496,6 +501,8 @@ class MonitorTask:
             file_baseline_ts=max(0.0, _f("file_baseline_ts", 0.0)),
             active_start=_s("active_start"),
             active_end=_s("active_end"),
+            send_start=_s("send_start"),
+            send_end=_s("send_end"),
             airsync_enabled=_b("airsync_enabled", False),
             airsync_webhook=_s("airsync_webhook"),
             airsync_token=_s("airsync_token"),
@@ -574,6 +581,22 @@ def _now_in_window(task: MonitorTask, now: datetime) -> bool:
     if task.repeat_mode == "once":
         return now.strftime("%Y-%m-%d") in set(task.run_dates)
     return True  # daily
+
+
+def _now_in_send_window(task: MonitorTask, now: datetime) -> bool:
+    """当前是否处于「消息发送时间段」内（只影响发送，不影响写表）。
+
+    send_start/send_end 为空或起止相同 = 全天发送（兼容未配置的老任务）；
+    支持跨夜，如 22:00-07:00 表示当天 22 点后到次日 7 点前发送。
+    """
+    s = str(getattr(task, "send_start", "") or "").strip()
+    e = str(getattr(task, "send_end", "") or "").strip()
+    if not s or not e or s == e:
+        return True
+    cur = now.strftime("%H:%M")
+    if s < e:
+        return s <= cur <= e
+    return cur >= s or cur <= e
 
 
 def _profiles_dir() -> Path:

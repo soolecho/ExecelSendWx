@@ -29,6 +29,7 @@ from .monitor_config import (
     MonitorManager,
     MonitorTask,
     _now_in_window,
+    _now_in_send_window,
     normalize_at_attach,
     normalize_sort_rules,
     should_mention,
@@ -546,13 +547,21 @@ class MonitorWorker(QThread):
             self._advance_baseline(task, fp, headers, rows, key_columns)
             return None
 
+        # 消息发送时间段：时段外照常扫描并写表，只是不给微信/企微/Agent 发消息。
+        # 未配置时（空或起止相同）= 全天发送，与旧版本行为一致。
+        send_window_ok = _now_in_send_window(task, datetime.now())
+        if not send_window_ok:
+            self.emit(
+                f"{log_prefix} 任务「{task.name}」当前不在发送时间段"
+                f"（{task.send_start}-{task.send_end}），本轮只写表不发消息")
+
         # 指定区域截图（仅「关闭对比」模式生效，与筛选/清洗/提取列并存、独立勾选）：
         # 勾选后图片内容改为截取 sheet 原始区域（不参与筛选/清洗），留空范围 = 整表已用区域。
         # 开启对比时忽略本功能并给出提示，图片仍按筛选数据渲染。
         snapshot_headers: Optional[List[str]] = None
         snapshot_rows: Optional[List[List[str]]] = None
         snapshot_spec: Optional[dict] = None
-        if getattr(task, "snapshot_enabled", False):
+        if getattr(task, "snapshot_enabled", False) and send_window_ok:
             if not task.compare_enabled:
                 # 截图可指定另一个工作表：留空/与数据表相同 → 用当前读入的整表
                 snap_sheet = (getattr(task, "snapshot_sheet", "") or "").strip()
@@ -607,7 +616,7 @@ class MonitorWorker(QThread):
         texts = []
         png_path: Optional[str] = None
         out_file: Optional[str] = None
-        if task.send_text:
+        if task.send_text and send_window_ok:
             # 先替换表格字段占位符（如 {{unique:小区}}），再渲染时间/天气等占位符
             title = _render_table_placeholders(
                 task.text_title, view_headers, view_rows,
@@ -618,7 +627,7 @@ class MonitorWorker(QThread):
                 title=_render_placeholders(title),
                 show_detail=task.text_detail,
             ))
-        if task.send_image:
+        if task.send_image and send_window_ok:
             tmp = os.path.join(tempfile.gettempdir(),
                                f"monitor_{datetime.now().strftime('%H%M%S%f')}.png")
             if snapshot_headers is not None:
@@ -632,7 +641,7 @@ class MonitorWorker(QThread):
             else:
                 png_path = monitor_engine.render_rows_image(view_headers, view_rows, tmp,
                                                             log_fn=lambda m: logger.info("monitor img: %s", m))
-        if task.send_file:
+        if task.send_file and send_window_ok:
             tmpx = os.path.join(tempfile.gettempdir(),
                                 f"monitor_{datetime.now().strftime('%H%M%S%f')}.xlsx")
             out_file = monitor_engine.build_out_file(view_headers, view_rows, tmpx)
@@ -657,13 +666,15 @@ class MonitorWorker(QThread):
                 task, headers, clean_rows, view_rows, remark,
                 key_columns, log_prefix)
 
-        self.emit(f"{log_prefix} 任务「{task.name}」文件「{name}」检出新增 {len(new_rows)} 条，清洗后保留 {len(clean_rows)} 条，开始推送…")
+        _stage = "开始推送…" if send_window_ok else "开始写表（不在发送时段）…"
+        self.emit(f"{log_prefix} 任务「{task.name}」文件「{name}」检出新增 {len(new_rows)} 条，清洗后保留 {len(clean_rows)} 条，{_stage}")
 
         # 企业微信 webhook 发送（v1.8.0）：纯 HTTP，不占用微信发送批次锁。
         # 企微失败不参与 any_failed/基线推进/连败计数——否则企微失败会让下轮把同批
         # 数据重复发给已成功的微信；企微失败只记日志并触发失败通知（有通知兜底）。
         wxwork_failed = False
-        if task.wxwork_enabled and task.wxwork_webhook and clean_rows:
+        if (send_window_ok and task.wxwork_enabled and task.wxwork_webhook
+                and clean_rows):
             try:
                 ok, detail = self._send_wecom(
                     task, texts, png_path, out_file, fp, log_prefix)
@@ -674,7 +685,7 @@ class MonitorWorker(QThread):
                 wxwork_failed = True
                 logger.exception("企业微信发送失败 %s", task.name)
                 self.emit(f"{log_prefix} 任务「{task.name}」企业微信发送失败: {exc}")
-        elif task.wxwork_enabled and clean_rows:
+        elif send_window_ok and task.wxwork_enabled and clean_rows:
             self.emit(f"{log_prefix} 任务「{task.name}」已勾选企业微信发送但 webhook 为空，跳过企微渠道")
 
         any_failed = False  # 微信推送 或 智能表格写入 任一失败即视为本次未完成 → 保留基线重试
@@ -690,9 +701,11 @@ class MonitorWorker(QThread):
         # 关闭微信只开 Agent 时，Agent 即主渠道，结果计入完成统计与基线重试。
         msg_delivered = 0
         msg_failed = 0
-        wx_channel_used = bool(task.wx_enabled and task.recipients and clean_rows)
+        wx_channel_used = bool(
+            send_window_ok and task.wx_enabled and task.recipients and clean_rows)
         agent_failed = False
-        if getattr(task, "agent_api_enabled", False) and clean_rows:
+        if (send_window_ok and getattr(task, "agent_api_enabled", False)
+                and clean_rows):
             if not task.recipients:
                 self.emit(
                     f"{log_prefix} 任务「{task.name}」已勾选 Agent WeChat API 但接收人为空，跳过该渠道")
@@ -811,7 +824,8 @@ class MonitorWorker(QThread):
 
         # v1.8.0：任一渠道发送失败（微信/智能表格/企微）时，按配置向独立 webhook 推送失败摘要。
         # 纯 HTTP，不占用批次锁；失败只记日志，不影响本轮基线推进结果。
-        if notify_failed and task.wxwork_fail_enabled and task.wxwork_fail_webhook:
+        if (notify_failed and task.wxwork_fail_enabled
+                and task.wxwork_fail_webhook and send_window_ok):
             try:
                 from . import wecom_sender
                 lines = [
