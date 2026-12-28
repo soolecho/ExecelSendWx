@@ -8914,9 +8914,14 @@ class MonitorTab(QWidget):
         self.airsync_headers_btn.setToolTip(
             "按上方 Webhook / 令牌 / 目标Sheet 读取在线表表头，填入目标列候选；\n"
             "映射表为空时会按表头自动建行，之后只需选择来源列。")
+        self.airsync_source_btn = QPushButton("读取来源表表头")
+        self.airsync_source_btn.setToolTip(
+            "按「监控目录」和「文件匹配」读取本地数据表表头，填入来源列候选；\n"
+            "与上方筛选区的「读取表头」等效。")
         map_btns.addWidget(self.airsync_map_add_btn)
         map_btns.addWidget(self.airsync_map_del_btn)
         map_btns.addWidget(self.airsync_headers_btn)
+        map_btns.addWidget(self.airsync_source_btn)
         map_btns.addStretch(1)
         adl.addLayout(map_btns)
 
@@ -9377,6 +9382,8 @@ class MonitorTab(QWidget):
         self.airsync_map_del_btn.clicked.connect(self._airsync_del_mapping_rows)
         self.airsync_headers_btn.clicked.connect(
             self._read_airsync_target_headers)
+        self.airsync_source_btn.clicked.connect(
+            self._read_airsync_source_headers)
         self.airsync_fill_add_btn.clicked.connect(
             lambda: (self._airsync_add_fill_row(), mark()))
         self.airsync_fill_del_btn.clicked.connect(self._airsync_del_fill_rows)
@@ -9913,6 +9920,27 @@ class MonitorTab(QWidget):
             self, "读取成功",
             f"目标表共 {len(headers)} 列：{preview}\n"
             "已填入映射表目标列候选，接下来选择对应的来源列即可。")
+
+    def _read_airsync_source_headers(self):
+        """读取本地数据表表头，填入映射表来源列候选（与筛选区「读取表头」一致）。"""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self._on_read_headers()
+        finally:
+            QApplication.restoreOverrideCursor()
+        headers = self._current_headers()
+        if not headers:
+            QMessageBox.warning(
+                self, "读取来源表表头",
+                "没读到来源表表头。请确认「监控目录」「文件匹配」已填好，"
+                "且目录里存在数据文件；具体原因见日志面板。")
+            return
+        self._refresh_airsync_source_choices()
+        preview = "、".join(headers[:12]) + ("…" if len(headers) > 12 else "")
+        QMessageBox.information(
+            self, "读取成功",
+            f"来源表共 {len(headers)} 列：{preview}\n"
+            "已填入映射表来源列候选项。")
 
     def _collect_airsync_mappings(self) -> List[dict]:
         result = []
