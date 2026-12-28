@@ -10,11 +10,13 @@
 upload_media 的 URL 由 webhook 推导：/webhook/send → /webhook/upload_media 并追加 &type=xxx。
 """
 import logging
+import mimetypes
 import os
 
 logger = logging.getLogger("ExcelSendWx.wecom")
 
 TEXT_MAX_CHARS = 2000  # 企微 text 上限 2048 字节，按字符截断留余量
+IMAGE_MAX_BYTES = 2 * 1024 * 1024  # 企微图片消息上限 2MB
 
 
 def _err(detail: str) -> tuple:
@@ -38,11 +40,29 @@ def _post_json(webhook: str, payload: dict, timeout: float):
     return True, "ok"
 
 
+def _guess_mime(path: str, media_type: str) -> str:
+    """按扩展名推断上传的 Content-Type。
+
+    企微 upload_media 会按 multipart 里的 Content-Type 校验媒体类型：
+    统一写 application/octet-stream 会被判 errcode=40004 invalid media type。
+    """
+    guessed = mimetypes.guess_type(path)[0]
+    if guessed:
+        return guessed
+    return "image/png" if media_type == "image" else "application/octet-stream"
+
+
 def _upload_media(webhook: str, path: str, media_type: str, timeout: float):
     """上传临时素材（file/image），返回 (ok, media_id or detail)。"""
     import requests
     if not webhook or not os.path.isfile(path):
         return False, "webhook 为空或文件不存在"
+    if media_type == "image":
+        size = os.path.getsize(path)
+        if size > IMAGE_MAX_BYTES:
+            return False, (
+                f"图片 {size / 1024 / 1024:.1f}MB 超过企业微信 2MB 上限，"
+                "请减少列数或缩短内容")
     upload_url = webhook.replace("/webhook/send", "/webhook/upload_media")
     sep = "&" if "?" in upload_url else "?"
     upload_url = f"{upload_url}{sep}type={media_type}"
@@ -51,7 +71,7 @@ def _upload_media(webhook: str, path: str, media_type: str, timeout: float):
             resp = requests.post(
                 upload_url,
                 files={"media": (os.path.basename(path), fh,
-                                 "application/octet-stream")},
+                                 _guess_mime(path, media_type))},
                 timeout=timeout,
             )
     except Exception as exc:
@@ -61,7 +81,11 @@ def _upload_media(webhook: str, path: str, media_type: str, timeout: float):
     except ValueError:
         return False, f"上传响应非 JSON: {resp.text[:120]}"
     if body.get("errcode") != 0:
-        return False, f"上传 errcode={body.get('errcode')} errmsg={body.get('errmsg')}"
+        detail = (f"上传 errcode={body.get('errcode')} "
+                  f"errmsg={body.get('errmsg')}")
+        if body.get("errcode") == 40004:
+            detail += "（图片需为 jpg/png 且内容有效）"
+        return False, detail
     media_id = body.get("media_id")
     if not media_id:
         return False, "上传成功但未返回 media_id"
