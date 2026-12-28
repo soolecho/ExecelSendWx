@@ -492,12 +492,10 @@ class MonitorWorker(QThread):
         for d in dropped:
             self.emit(f"{log_prefix} 任务「{task.name}」行{d['row_idx'] + 1} 清洗剔除（{d['column']}）: {d['reason']}")
 
-        # 清洗后条数判断拦截：若 len(clean_rows) OP limit_count 命中，则本次不发送。
-        # 基线照常推进（等同"已处理"），避免同批数据被反复拦截刷日志。
-        if task.limit_enabled and task.limit_op and self._limit_hit(task, len(clean_rows)):
-            self.emit(f"{log_prefix} 任务「{task.name}」文件「{name}」清洗后 {len(clean_rows)} 条命中条数判断（{task.limit_op} {task.limit_count}），本次不发送")
-            self._advance_baseline(task, fp, headers, rows, key_columns)
-            return None
+        # 自定义备注列：非空时在提取列每行末尾追加一列固定文案（所有行相同，紧随提取列之后），
+        # 作用于文字/图片/文件/智能表格四个共享 view_rows 的输出。
+        remark = getattr(task, "remark_text", "") or ""
+        remark = _render_placeholders(remark).strip()  # 支持 {{date}}/{{time:HH点}} 等
 
         # 可选排序：清洗后的行先按排序条件逐级排序，再统一生成文字/图片/文件/智能表格，
         # 保证各出口顺序一致。时间列按日期时间比较，数字列按数值比较。
@@ -525,13 +523,28 @@ class MonitorWorker(QThread):
         view_headers, view_rows = monitor_engine.extract_columns_by(
             headers, clean_rows, task.extract_columns
         )
-        # 自定义备注列：非空时在提取列每行末尾追加一列固定文案（所有行相同，紧随提取列之后），
-        # 作用于文字/图片/文件/智能表格四个共享 view_rows 的输出。
-        remark = getattr(task, "remark_text", "") or ""
-        remark = _render_placeholders(remark).strip()  # 支持 {{date}}/{{time:HH点}} 等
+        # 备注文案已在条数判断前算好，这里只负责追加到提取列末尾
         if remark:
             view_headers = [*view_headers, "备注"]
             view_rows = [list(r) + [remark] for r in view_rows]
+
+        # 清洗后条数判断拦截：若 len(clean_rows) OP limit_count 命中，则本次不发送。
+        # 基线照常推进（等同"已处理"），避免同批数据被反复拦截刷日志。
+        # 勾选「拦截时仍写入智能表格」时只跳过发送，仍按映射把数据写进在线表。
+        if task.limit_enabled and task.limit_op and self._limit_hit(task, len(clean_rows)):
+            self.emit(f"{log_prefix} 任务「{task.name}」文件「{name}」清洗后 {len(clean_rows)} 条命中条数判断（{task.limit_op} {task.limit_count}），本次不发送")
+            if (getattr(task, "limit_write_airsync", False)
+                    and task.airsync_enabled and clean_rows):
+                write_failed = self._write_airsync(
+                    task, headers, clean_rows, view_rows, remark,
+                    key_columns, log_prefix)
+                if write_failed:
+                    self.emit(
+                        f"{log_prefix} 任务「{task.name}」拦截时写表失败，"
+                        "本轮不推进基线，下一轮重试")
+                    return None
+            self._advance_baseline(task, fp, headers, rows, key_columns)
+            return None
 
         # 指定区域截图（仅「关闭对比」模式生效，与筛选/清洗/提取列并存、独立勾选）：
         # 勾选后图片内容改为截取 sheet 原始区域（不参与筛选/清洗），留空范围 = 整表已用区域。
@@ -640,121 +653,9 @@ class MonitorWorker(QThread):
         # 将清洗/提取后的行（去掉首行标题）追加写入用户自己的金山智能表格指定 sheet 指定列。
         airsync_failed = False
         if task.airsync_enabled and clean_rows:
-            # 逐行去重：微信发送失败保留基线后，下一轮对比旧基线检出的行 = 上轮已写行 + 新文件新增行
-            # （集合变大）。按行键过滤掉已写入过的行，只追加真正新增的行，避免同批数据写两次。
-            # 行键算法与 diff_incremental/build_baseline 一致（key_columns 对应列值 / 整行哈希）。
-            written_keys = set(task.airsync_written_keys or [])
-            _, clean_keys = monitor_engine.diff_incremental(
-                headers, clean_rows, [], key_columns
-            )
-            mappings = list(getattr(task, "airsync_mappings", []) or [])
-            fill_cols = [
-                str(c).strip()
-                for c in (getattr(task, "airsync_fill_columns", []) or [])
-                if str(c).strip()
-            ]
-            mapping_enabled = (
-                bool(getattr(task, "airsync_mapping_enabled", False)) and bool(mappings)
-            )
-            fill_enabled = (
-                bool(getattr(task, "airsync_fill_enabled", False)) and bool(fill_cols)
-            )
-            # 只有配置了列映射才走映射写入；只开公式下拉时仍按原方式写数据，写完再下拉
-            use_mapped = mapping_enabled
-
-            if use_mapped:
-                # 映射/下拉按原始表头取值，未配置的列不写
-                pending_clean: List[List[str]] = []
-                pending_keys: List[str] = []
-                for r, k in zip(clean_rows, clean_keys):
-                    if k not in written_keys:
-                        pending_clean.append(r)
-                        pending_keys.append(k)
-                if not pending_clean:
-                    self.emit(f"{log_prefix} 任务「{task.name}」本轮新增已写入过智能表格，跳过重复写入（仅重试微信）")
-                else:
-                    header_index = {}
-                    for i, h in enumerate(headers):
-                        name = str(h).strip()
-                        header_index.setdefault(name, i)
-                        header_index.setdefault(name.casefold(), i)
-                    mapped_columns = []
-                    missing = []
-                    for m in mappings:
-                        src = str(m.get("source") or "").strip()
-                        tgt = str(m.get("target") or "").strip()
-                        if not src or not tgt:
-                            continue
-                        values, ok = _resolve_mapping_values(
-                            src, header_index, pending_clean, remark)
-                        if not ok:
-                            missing.append(src)
-                            continue
-                        mapped_columns.append((tgt, values))
-                    if missing:
-                        airsync_failed = True
-                        self.emit(
-                            f"{log_prefix} 任务「{task.name}」写入智能表格失败: "
-                            f"来源列不存在 {', '.join(missing)}")
-                    else:
-                        try:
-                            ok, detail = monitor_engine.airsync_append_mapped(
-                                task.airsync_webhook, task.airsync_token,
-                                task.airsync_sheet, task.airsync_start_col,
-                                mapped_columns,
-                                fill_cols if getattr(task, "airsync_fill_enabled", False) else [],
-                                len(pending_clean),
-                                fill_lookback=getattr(
-                                    task, "airsync_fill_lookback", 50),
-                                fill_repair=bool(getattr(
-                                    task, "airsync_fill_repair", False)),
-                            )
-                            if ok:
-                                task.airsync_written_keys = sorted(
-                                    written_keys | set(pending_keys))
-                                self.store.save(task)
-                                self.emit(f"{log_prefix} 任务「{task.name}」已写入智能表格（{detail}）")
-                            else:
-                                airsync_failed = True
-                                self.emit(f"{log_prefix} 任务「{task.name}」写入智能表格失败: {detail}")
-                        except Exception as exc:
-                            airsync_failed = True
-                            logger.exception("写入智能表格失败 %s", task.name)
-                            self.emit(f"{log_prefix} 任务「{task.name}」写入智能表格失败: {exc}")
-            else:
-                pending_keys = []
-                pending_rows: List[List[str]] = []
-                for r, k in zip(view_rows, clean_keys):
-                    if k not in written_keys:
-                        pending_rows.append(r)
-                        pending_keys.append(k)
-                if not pending_rows:
-                    self.emit(f"{log_prefix} 任务「{task.name}」本轮新增已写入过智能表格，跳过重复写入（仅重试微信）")
-                else:
-                    try:
-                        ok, detail = monitor_engine.airsync_append(
-                            task.airsync_webhook, task.airsync_token,
-                            task.airsync_sheet, task.airsync_start_col,
-                            task.airsync_col_count, pending_rows,
-                            fill_columns=fill_cols if fill_enabled else None,
-                            fill_lookback=getattr(
-                                task, "airsync_fill_lookback", 50),
-                            fill_repair=bool(getattr(
-                                task, "airsync_fill_repair", False)),
-                        )
-                        if ok:
-                            # 合并（并集）而非覆盖：本轮真正新增的行键并入历史已写记录，
-                            # 保留上一轮已写但本轮因失败被再次检出的行键，防止重复写入。
-                            task.airsync_written_keys = sorted(written_keys | set(pending_keys))
-                            self.store.save(task)
-                            self.emit(f"{log_prefix} 任务「{task.name}」已写入智能表格（{detail}）")
-                        else:
-                            airsync_failed = True
-                            self.emit(f"{log_prefix} 任务「{task.name}」写入智能表格失败: {detail}")
-                    except Exception as exc:
-                        airsync_failed = True
-                        logger.exception("写入智能表格失败 %s", task.name)
-                        self.emit(f"{log_prefix} 任务「{task.name}」写入智能表格失败: {exc}")
+            airsync_failed = self._write_airsync(
+                task, headers, clean_rows, view_rows, remark,
+                key_columns, log_prefix)
 
         self.emit(f"{log_prefix} 任务「{task.name}」文件「{name}」检出新增 {len(new_rows)} 条，清洗后保留 {len(clean_rows)} 条，开始推送…")
 
@@ -970,6 +871,122 @@ class MonitorWorker(QThread):
         else:
             self.emit(f"{log_prefix} 任务「{task.name}」无可用接收人，跳过发送；已记录处理进度")
         return (msg_delivered, msg_failed, notify_failed)
+
+    def _write_airsync(self, task: MonitorTask, headers, clean_rows,
+                       view_rows, remark, key_columns, log_prefix: str) -> bool:
+        """把本轮数据追加写入智能表格，返回是否失败。
+
+        逐行去重：微信发送失败保留基线后，下一轮对比旧基线检出的行
+        = 上轮已写行 + 新文件新增行（集合变大）。按行键过滤掉已写过的行，
+        只追加真正新增的行，避免同批数据写两次。行键算法与
+        diff_incremental/build_baseline 一致（key_columns 对应列值 / 整行哈希）。
+        """
+        written_keys = set(task.airsync_written_keys or [])
+        _, clean_keys = monitor_engine.diff_incremental(
+            headers, clean_rows, [], key_columns)
+        mappings = list(getattr(task, "airsync_mappings", []) or [])
+        fill_cols = [
+            str(c).strip()
+            for c in (getattr(task, "airsync_fill_columns", []) or [])
+            if str(c).strip()
+        ]
+        mapping_enabled = (
+            bool(getattr(task, "airsync_mapping_enabled", False)) and bool(mappings)
+        )
+        fill_enabled = (
+            bool(getattr(task, "airsync_fill_enabled", False)) and bool(fill_cols)
+        )
+        # 只有配置了列映射才走映射写入；只开公式下拉时仍按原方式写数据，写完再下拉
+        use_mapped = mapping_enabled
+
+        if use_mapped:
+            # 映射/下拉按原始表头取值，未配置的列不写
+            pending_clean = []
+            pending_keys = []
+            for r, k in zip(clean_rows, clean_keys):
+                if k not in written_keys:
+                    pending_clean.append(r)
+                    pending_keys.append(k)
+            if not pending_clean:
+                self.emit(f"{log_prefix} 任务「{task.name}」本轮新增已写入过智能表格，跳过重复写入（仅重试微信）")
+                return False
+            header_index = {}
+            for i, h in enumerate(headers):
+                name = str(h).strip()
+                header_index.setdefault(name, i)
+                header_index.setdefault(name.casefold(), i)
+            mapped_columns = []
+            missing = []
+            for m in mappings:
+                src = str(m.get("source") or "").strip()
+                tgt = str(m.get("target") or "").strip()
+                if not src or not tgt:
+                    continue
+                values, ok = _resolve_mapping_values(
+                    src, header_index, pending_clean, remark)
+                if not ok:
+                    missing.append(src)
+                    continue
+                mapped_columns.append((tgt, values))
+            if missing:
+                self.emit(
+                    f"{log_prefix} 任务「{task.name}」写入智能表格失败: "
+                    f"来源列不存在 {', '.join(missing)}")
+                return True
+            try:
+                ok, detail = monitor_engine.airsync_append_mapped(
+                    task.airsync_webhook, task.airsync_token,
+                    task.airsync_sheet, task.airsync_start_col,
+                    mapped_columns,
+                    fill_cols if getattr(task, "airsync_fill_enabled", False) else [],
+                    len(pending_clean),
+                    fill_lookback=getattr(task, "airsync_fill_lookback", 50),
+                    fill_repair=bool(getattr(task, "airsync_fill_repair", False)),
+                )
+                if ok:
+                    task.airsync_written_keys = sorted(
+                        written_keys | set(pending_keys))
+                    self.store.save(task)
+                    self.emit(f"{log_prefix} 任务「{task.name}」已写入智能表格（{detail}）")
+                    return False
+                self.emit(f"{log_prefix} 任务「{task.name}」写入智能表格失败: {detail}")
+                return True
+            except Exception as exc:
+                logger.exception("写入智能表格失败 %s", task.name)
+                self.emit(f"{log_prefix} 任务「{task.name}」写入智能表格失败: {exc}")
+                return True
+
+        pending_keys = []
+        pending_rows = []
+        for r, k in zip(view_rows, clean_keys):
+            if k not in written_keys:
+                pending_rows.append(r)
+                pending_keys.append(k)
+        if not pending_rows:
+            self.emit(f"{log_prefix} 任务「{task.name}」本轮新增已写入过智能表格，跳过重复写入（仅重试微信）")
+            return False
+        try:
+            ok, detail = monitor_engine.airsync_append(
+                task.airsync_webhook, task.airsync_token,
+                task.airsync_sheet, task.airsync_start_col,
+                task.airsync_col_count, pending_rows,
+                fill_columns=fill_cols if fill_enabled else None,
+                fill_lookback=getattr(task, "airsync_fill_lookback", 50),
+                fill_repair=bool(getattr(task, "airsync_fill_repair", False)),
+            )
+            if ok:
+                # 合并（并集）而非覆盖：本轮真正新增的行键并入历史已写记录，
+                # 保留上一轮已写但本轮因失败被再次检出的行键，防止重复写入。
+                task.airsync_written_keys = sorted(written_keys | set(pending_keys))
+                self.store.save(task)
+                self.emit(f"{log_prefix} 任务「{task.name}」已写入智能表格（{detail}）")
+                return False
+            self.emit(f"{log_prefix} 任务「{task.name}」写入智能表格失败: {detail}")
+            return True
+        except Exception as exc:
+            logger.exception("写入智能表格失败 %s", task.name)
+            self.emit(f"{log_prefix} 任务「{task.name}」写入智能表格失败: {exc}")
+            return True
 
     @staticmethod
     def _limit_hit(task: MonitorTask, n: int) -> bool:

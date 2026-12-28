@@ -9000,10 +9000,17 @@ class MonitorTab(QWidget):
         self.limit_count_spin.setEnabled(False)
         limit_row.addWidget(self.limit_count_spin)
         limit_row.addWidget(QLabel("条"))
+        self.limit_airsync_check = QCheckBox("拦截时仍写入智能表格")
+        self.limit_airsync_check.setToolTip(
+            "勾选后：命中条数判断时只跳过微信/企微发送，仍把清洗后的数据写入智能表格。\n"
+            "不勾选（默认）保持旧行为：整轮跳过，不写表也不发送。")
+        self.limit_airsync_check.setEnabled(False)
         self.limit_enabled_check.toggled.connect(
             lambda on: (self.limit_op_combo.setEnabled(on),
-                        self.limit_count_spin.setEnabled(on)))
+                        self.limit_count_spin.setEnabled(on),
+                        self.limit_airsync_check.setEnabled(on)))
         send_layout.addLayout(limit_row)
+        send_layout.addWidget(self.limit_airsync_check)
 
         # 指定区域截图（与筛选/清洗/提取列并存、独立勾选；仅「关闭对比」模式生效）
         self.snapshot_check = QCheckBox("指定区域截图（仅关闭对比时生效）")
@@ -9360,6 +9367,7 @@ class MonitorTab(QWidget):
         self.limit_enabled_check.stateChanged.connect(mark)
         self.limit_op_combo.currentIndexChanged.connect(mark)
         self.limit_count_spin.valueChanged.connect(mark)
+        self.limit_airsync_check.stateChanged.connect(mark)
         self.send_order_combo.currentIndexChanged.connect(mark)
         self.snapshot_check.stateChanged.connect(mark)
         self.snapshot_range_edit.textChanged.connect(mark)
@@ -10214,6 +10222,9 @@ class MonitorTab(QWidget):
             idx_lim = self.limit_op_combo.findData(task.limit_op)
             self.limit_op_combo.setCurrentIndex(idx_lim if idx_lim >= 0 else 0)
             self.limit_count_spin.setValue(task.limit_count)
+            self.limit_airsync_check.setChecked(
+                bool(getattr(task, "limit_write_airsync", False)))
+            self.limit_airsync_check.setEnabled(task.limit_enabled)
             self.snapshot_check.setChecked(task.snapshot_enabled)
             self.snapshot_range_edit.setText(task.snapshot_range)
             self._fill_sheet_combo(
@@ -10358,6 +10369,7 @@ class MonitorTab(QWidget):
         task.limit_enabled = self.limit_enabled_check.isChecked()
         task.limit_op = self.limit_op_combo.currentData() or ""
         task.limit_count = self.limit_count_spin.value()
+        task.limit_write_airsync = self.limit_airsync_check.isChecked()
         task.snapshot_enabled = self.snapshot_check.isChecked()
         task.snapshot_range = self.snapshot_range_edit.text().strip()
         task.snapshot_sheet = self._sheet_combo_value(self.snapshot_sheet_combo)
@@ -10537,6 +10549,8 @@ class MonitorTab(QWidget):
             self.limit_op_combo.setEnabled(False)
             self.limit_count_spin.setValue(0)
             self.limit_count_spin.setEnabled(False)
+            self.limit_airsync_check.setChecked(False)
+            self.limit_airsync_check.setEnabled(False)
             self.snapshot_check.setChecked(False)
             self.snapshot_range_edit.clear()
             self._fill_sheet_combo(

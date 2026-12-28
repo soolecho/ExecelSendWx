@@ -337,6 +337,9 @@ class MonitorTask:
     limit_enabled: bool = False
     limit_op: str = ""          # ''/'>'/'<'/'=='
     limit_count: int = 0
+    # 命中条数判断（本次不发微信）时，是否仍把清洗后的数据写入智能表格。
+    # 默认关闭：保持旧行为（拦截时整轮跳过，不写表）。勾选后可做到「只汇总不打扰」。
+    limit_write_airsync: bool = False
     # 是否递归扫描监控目录的子文件夹（默认仅当前层，避免大目录过慢）
     include_subdir: bool = False
     # 首次开始自动监控的时间基线（time.time()）：首次轮询时把目录里已有文件
@@ -488,6 +491,7 @@ class MonitorTask:
             limit_enabled=_b("limit_enabled", False),
             limit_op=_s("limit_op", ""),
             limit_count=max(0, _i("limit_count", 0)),
+            limit_write_airsync=_b("limit_write_airsync", False),
             include_subdir=_b("include_subdir", False),
             file_baseline_ts=max(0.0, _f("file_baseline_ts", 0.0)),
             active_start=_s("active_start"),
