@@ -8894,7 +8894,8 @@ class MonitorTab(QWidget):
         self.airsync_mapping_check = QCheckBox("列映射写入（按目标列指定来源列）")
         self.airsync_mapping_check.setToolTip(
             "勾选后按下方映射逐列写入，不再使用起始列/列数（起始列只用于定位最后一行）。\n"
-            "目标列支持 A、B、1、2 或目标表表头名称；来源列可选原始数据表任意列。\n"
+            "目标列支持 A、B、1、2 或目标表表头名称；来源列与「发送保留列」同一批表头，\n"
+            "也可选 @备注 引用备注列文案。\n"
             "来源列也可填固定值：固定:已处理 / 固定值:待跟进 / =已完成，所有行写同一段文字；\n"
             "填 @备注 则引用「备注列」里的文案；固定值支持 {{date}}、{{time}} 等占位符。")
         adl.addWidget(self.airsync_mapping_check)
@@ -9642,25 +9643,50 @@ class MonitorTab(QWidget):
             self._sheet_combo_value(self.snapshot_sheet_combo), "（同数据表）")
         self.log(f"已读取 {os.path.basename(latest)} 的工作表: {', '.join(names)}")
 
-    def _on_read_headers(self):
+    def _find_source_file(self) -> Optional[str]:
+        """按监控目录/文件匹配/前缀/子文件夹找来源文件，取最新一个。
+
+        规则与轮询 worker 保持一致：跳过多选前缀不符的文件、
+        Excel 锁文件（~$xxx.xlsx）与临时备份（~xxx.tmp）。
+        找不到时把目录、匹配规则、前缀写进日志，便于排查。
+        """
         watch_path = self.watch_path_edit.text().strip()
         if not watch_path or not os.path.isdir(watch_path):
-            self.log("请先填写有效的监控目录")
-            return
+            self.log(f"监控目录无效：{watch_path or '(空)'}"
+                     "（请检查目录是否存在、是否可访问）")
+            return None
         patterns = [p.strip() for p in
                     (self.pattern_edit.text() or "*.*").split(";") if p.strip()]
-        file_path = None
-        for pat in patterns or ["*.*"]:
-            hits = glob.glob(os.path.join(watch_path, pat))
-            for h in hits:
-                if os.path.isfile(h):
-                    file_path = h
-                    break
-            if file_path:
-                break
-        if not file_path:
-            self.log("目录下没有匹配的文件，无法读取表头")
-            return
+        patterns = patterns or ["*.*"]
+        recursive = self.include_subdir_check.isChecked()
+        prefix = self.file_prefix_edit.text().strip()
+        candidates = []
+        for pat in patterns:
+            search = pat
+            if recursive and not search.startswith("**/"):
+                search = "**/" + pat
+            for p in glob.glob(os.path.join(watch_path, search),
+                               recursive=recursive):
+                if not os.path.isfile(p):
+                    continue
+                base = os.path.basename(p)
+                if base.startswith("~$") or (
+                        base.startswith("~") and base.lower().endswith(".tmp")):
+                    continue
+                if prefix and not base.startswith(prefix):
+                    continue
+                candidates.append(p)
+        if not candidates:
+            self.log(
+                f"目录下没有匹配的文件：目录={watch_path}，"
+                f"匹配={';'.join(patterns)}"
+                + (f"，文件名前缀={prefix}" if prefix else "")
+                + ("，已开启包含子文件夹" if recursive else ""))
+            return None
+        return max(candidates, key=os.path.getmtime)
+
+    def _load_headers_from(self, file_path: str) -> List[str]:
+        """读取指定数据文件的表头并回填各列下拉候选，返回表头（失败为空列表）。"""
         try:
             from modules import monitor_engine
             headers, _rows = monitor_engine.read_sheet_rows(
@@ -9697,8 +9723,16 @@ class MonitorTab(QWidget):
                 self.log(f"已读取 {os.path.basename(file_path)} 的表头 {len(headers)} 列")
             else:
                 self.log(f"已读取 {os.path.basename(file_path)} 首个 sheet 的表头 {len(headers)} 列")
+            return headers
         except Exception as exc:
             self.log(f"读取表头失败: {exc}")
+            return []
+
+    def _on_read_headers(self):
+        file_path = self._find_source_file()
+        if not file_path:
+            return
+        self._load_headers_from(file_path)
 
     # ----------------------------- 列设置(清洗/保留/对比) helper -----------------------------
     def _add_col_input_row(self, column_layout, list_widget):
@@ -9796,15 +9830,34 @@ class MonitorTab(QWidget):
         return headers
 
     # -------------------- AirScript 列映射 / 公式下拉 --------------------
+    def _airsync_source_candidates(self) -> List[str]:
+        """来源列候选：与「发送保留列」等列设置同一批表头，另加 @备注。
+
+        表头来自筛选列下拉与清洗/保留/对比三个列列表的并集，
+        这样即使没点「读取表头」、但任务里已保存过列名，这里也能直接选。
+        """
+        names: List[str] = []
+        for h in self._current_headers():
+            if h and h not in names:
+                names.append(h)
+        for lw in (self.extract_cols_list, self.clean_cols_list,
+                   self.compare_cols_list):
+            for i in range(lw.count()):
+                text = lw.item(i).text().strip()
+                if text and text not in names:
+                    names.append(text)
+        return names
+
     def _airsync_source_combo(self, current: str = "") -> QComboBox:
         combo = QComboBox()
         combo.setEditable(True)
         combo.setToolTip(
-            "选择原始数据表列名；也可直接输入固定值：\n"
+            "选择原始数据表列名（与「发送保留列」同一批表头）；也可直接输入固定值：\n"
             "固定:已处理 / 固定值:待跟进 / =已完成（所有行写同一段文字）\n"
             "@备注 表示引用「备注列」配置的文案；支持 {{date}}、{{time}} 等占位符。")
         combo.addItem("")
-        for h in self._current_headers():
+        combo.addItem("@备注")
+        for h in self._airsync_source_candidates():
             combo.addItem(h)
         combo.setCurrentText(str(current or ""))
         combo.currentTextChanged.connect(self._mark_form_dirty)
@@ -9854,7 +9907,7 @@ class MonitorTab(QWidget):
 
     def _refresh_airsync_source_choices(self):
         """表头读取后刷新映射表来源列下拉（保留用户已填内容）。"""
-        headers = self._current_headers()
+        headers = self._airsync_source_candidates()
         for r in range(self.airsync_mapping_table.rowCount()):
             combo = self.airsync_mapping_table.cellWidget(r, 1)
             if not isinstance(combo, QComboBox):
@@ -9863,6 +9916,7 @@ class MonitorTab(QWidget):
             combo.blockSignals(True)
             combo.clear()
             combo.addItem("")
+            combo.addItem("@备注")
             for h in headers:
                 combo.addItem(h)
             combo.setCurrentText(current)
@@ -9922,18 +9976,36 @@ class MonitorTab(QWidget):
             "已填入映射表目标列候选，接下来选择对应的来源列即可。")
 
     def _read_airsync_source_headers(self):
-        """读取本地数据表表头，填入映射表来源列候选（与筛选区「读取表头」一致）。"""
+        """读取本地数据表表头，填入映射表来源列候选（与筛选区「读取表头」一致）。
+
+        监控目录里没匹配文件时，允许手动指定一个数据文件读表头，
+        方便在数据文件还没到目录前先把映射配好。
+        """
+        headers: List[str] = []
+        file_path = self._find_source_file()
+        if not file_path:
+            answer = QMessageBox.question(
+                self, "读取来源表表头",
+                "监控目录里没有匹配的数据文件，是否手动选择一个文件读取表头？")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            picked, _ = QFileDialog.getOpenFileName(
+                self, "选择来源数据文件",
+                self.watch_path_edit.text().strip(),
+                "Excel 文件 (*.xlsx *.xls *.xlsm *.csv);;所有文件 (*.*)")
+            if not picked:
+                return
+            file_path = picked
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            self._on_read_headers()
+            headers = self._load_headers_from(file_path)
         finally:
             QApplication.restoreOverrideCursor()
-        headers = self._current_headers()
         if not headers:
             QMessageBox.warning(
                 self, "读取来源表表头",
-                "没读到来源表表头。请确认「监控目录」「文件匹配」已填好，"
-                "且目录里存在数据文件；具体原因见日志面板。")
+                f"没读到「{os.path.basename(file_path)}」的表头，"
+                "可能不是 Excel 文件或首行没有列名；具体原因见日志面板。")
             return
         self._refresh_airsync_source_choices()
         preview = "、".join(headers[:12]) + ("…" if len(headers) > 12 else "")
