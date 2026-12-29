@@ -1145,7 +1145,8 @@ main{padding:14px;max-width:920px;margin:0 auto}
   function wxDoc(){
     const b = location.origin;
     $("wxApiDoc").textContent =
-      "鉴权：先 POST /api/login {\"password\":\"网页密码\"} 取 token，之后每个请求带请求头 X-Web-Token: <token>（或沿用 Cookie）。\n\n" +
+      "鉴权：① 推荐用设置页生成的固定 API Key——请求头 X-Web-Token: <API Key>（长期有效）；\n" +
+      "      ② 或先 POST /api/login {\"password\":\"网页密码\"} 取 token，请求头 X-Web-Token: <token>（有效期见「登录有效期」设置）。\n\n" +
       "GET  " + b + "/api/wechat/status                              账号 / 就绪 / 监听状态\n" +
       "GET  " + b + "/api/wechat/groups                              全部群聊（含成员数）\n" +
       "GET  " + b + "/api/wechat/sessions?limit=100                  最近会话\n" +

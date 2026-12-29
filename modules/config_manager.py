@@ -329,6 +329,15 @@ class ConfigManager:
         return port
 
     @staticmethod
+    def _normalize_session_hours(value):
+        """网页登录有效期（小时）：0=永久，只允许 12/24/72/168/0，其余回退 12。"""
+        try:
+            hours = int(value)
+        except (TypeError, ValueError):
+            return 12
+        return hours if hours in (0, 12, 24, 72, 168) else 12
+
+    @staticmethod
     def _normalize_global_settings(raw):
         """规范化全局设置，返回一个含默认值的完整 dict。"""
         if not isinstance(raw, dict):
@@ -462,6 +471,10 @@ class ConfigManager:
             "web_password_salt": str(
                 raw.get("web_password_salt", "") or ""
             ).strip(),
+            # 登录有效期（小时，0=永久）与固定 API Key（外部程序免登录调用）
+            "web_session_hours": ConfigManager._normalize_session_hours(
+                raw.get("web_session_hours", 12)),
+            "web_api_key": str(raw.get("web_api_key", "") or "").strip(),
             # 微信在线巡检（进程 + 本地库可读性），异常/恢复时推企业微信
             "wx_health_enabled": bool(raw.get("wx_health_enabled", False)),
             "wx_health_webhook": str(

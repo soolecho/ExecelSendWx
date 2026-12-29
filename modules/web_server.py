@@ -36,6 +36,8 @@ logger = logging.getLogger("ExcelSendWx.web")
 PBKDF2_ITERATIONS = 200_000
 SESSION_COOKIE = "wxweb_session"
 SESSION_TTL_SEC = 12 * 3600
+# 「永久不过期」会话的到期时间占位（约公元 3000 年）
+PERMANENT_SESSION_EXPIRY = 32503680000.0
 MAX_BODY_BYTES = 50 * 1024 * 1024  # 单次上传上限 50MB
 
 DATA_EXTS = {".xlsx", ".xls", ".csv"}
@@ -790,10 +792,40 @@ class WebService:
         except OSError as exc:
             logger.warning("[web] 保存登录会话失败: %s", exc)
 
+    # ---------------- 接口密钥 / 有效期 ----------------
+    def session_ttl(self) -> float:
+        """登录有效期（秒）；0 表示永久不过期，由全局设置决定。"""
+        try:
+            hours = int(self.config_manager.load_global_settings().get(
+                "web_session_hours", 12))
+        except (TypeError, ValueError):
+            hours = 12
+        except Exception:
+            return float(SESSION_TTL_SEC)
+        if hours <= 0:
+            return 0.0
+        return float(hours) * 3600
+
+    def api_key(self) -> str:
+        """固定 API Key（设置页生成）：其他程序带它即可免登录调用接口。"""
+        try:
+            return str(self.config_manager.load_global_settings().get(
+                "web_api_key", "") or "").strip()
+        except Exception:
+            return ""
+
+    def is_valid_api_key(self, token: str) -> bool:
+        key = self.api_key()
+        if not key or not token:
+            return False
+        return hmac.compare_digest(str(token), key)
+
     def create_session(self) -> str:
         token = secrets.token_urlsafe(32)
+        ttl = self.session_ttl()
+        expiry = PERMANENT_SESSION_EXPIRY if ttl <= 0 else time.time() + ttl
         with self._sessions_lock():
-            self._sessions[token] = time.time() + SESSION_TTL_SEC
+            self._sessions[token] = expiry
             self._save_sessions()
         return token
 
@@ -1053,7 +1085,10 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         return ""
 
     def _require_auth(self) -> bool:
-        if self.service.check_session(self._cookie_token()):
+        token = self._cookie_token()
+        # 登录会话（Cookie / 令牌）或固定 API Key 均可
+        if (self.service.check_session(token)
+                or self.service.is_valid_api_key(token)):
             return True
         self._send_json(
             {"ok": False, "error": "未登录或登录已过期", "need_login": True},
@@ -1288,11 +1323,15 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         data = self._read_json()
         password = str(data.get("password", "") or "")
         token = self.service.verify_login(password, self._client_ip())
+        ttl = self.service.session_ttl()
+        # 永久有效期用 10 年 Cookie，避免浏览器会话提前失效
+        max_age = int(ttl) if ttl > 0 else 10 * 365 * 24 * 3600
         cookie = (
-            f"{SESSION_COOKIE}={token}; Path=/; Max-Age={SESSION_TTL_SEC}; "
+            f"{SESSION_COOKIE}={token}; Path=/; Max-Age={max_age}; "
             "HttpOnly; SameSite=Lax")
         # token 同时返回给调用方，外部程序可用请求头 X-Web-Token 免 Cookie 调用
-        self._send_json({"ok": True, "token": token}, cookie=cookie)
+        self._send_json(
+            {"ok": True, "token": token, "expires_in": int(ttl)}, cookie=cookie)
 
     def _handle_upload(self, query):
         filename = (query.get("filename") or ["upload.xlsx"])[0]

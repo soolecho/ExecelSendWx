@@ -5,6 +5,7 @@ import html
 import logging
 import math
 import re
+import secrets
 import threading
 import time
 from collections import deque
@@ -11363,6 +11364,36 @@ class GlobalSettingsTab(QWidget):
         ui_theme.apply_tone(self.web_pwd_hint, "muted", small=True)
         wl.addWidget(self.web_pwd_hint)
 
+        sess_row = QHBoxLayout()
+        sess_row.addWidget(QLabel("登录有效期："))
+        self.web_session_combo = QComboBox()
+        for text, hours in (("12 小时", 12), ("24 小时", 24),
+                            ("3 天", 72), ("7 天", 168),
+                            ("永久（不过期）", 0)):
+            self.web_session_combo.addItem(text, hours)
+        self.web_session_combo.setFixedWidth(140)
+        self.web_session_combo.setToolTip(
+            "网页/接口登录令牌的有效期，改完对下一次登录生效。\n"
+            "外部程序不想处理过期，可在下面生成固定 API Key 免登录调用。")
+        sess_row.addWidget(self.web_session_combo)
+        sess_row.addStretch(1)
+        wl.addLayout(sess_row)
+
+        api_row = QHBoxLayout()
+        api_row.addWidget(QLabel("API Key："))
+        self.web_api_key_edit = QLineEdit()
+        self.web_api_key_edit.setReadOnly(True)
+        self.web_api_key_edit.setPlaceholderText("未生成（生成后外部程序免登录调用接口）")
+        api_row.addWidget(self.web_api_key_edit, 1)
+        self.web_api_key_btn = QPushButton("生成 / 重置")
+        self.web_api_key_btn.setToolTip(
+            "生成一个长期有效的接口密钥，调用时带请求头 X-Web-Token: <API Key>\n"
+            "或 Authorization: Bearer <API Key>。重置后旧密钥立即失效。")
+        api_row.addWidget(self.web_api_key_btn)
+        self.web_api_key_copy_btn = QPushButton("复制")
+        api_row.addWidget(self.web_api_key_copy_btn)
+        wl.addLayout(api_row)
+
         web_tip = QLabel(
             "密码只保存加密摘要，不会以明文保存；忘记密码可直接设置新密码。\n"
             "网页与电脑端共用同一套发送互斥：一端正在发送时，另一端会提示稍后再试。"
@@ -11481,6 +11512,10 @@ class GlobalSettingsTab(QWidget):
         self.web_port_spin.valueChanged.connect(self._on_debounced_change)
         self.web_pwd_save_btn.clicked.connect(self._on_save_web_password)
         self.web_open_btn.clicked.connect(self.web_open_requested.emit)
+        self.web_session_combo.currentIndexChanged.connect(
+            self._on_debounced_change)
+        self.web_api_key_btn.clicked.connect(self._on_generate_api_key)
+        self.web_api_key_copy_btn.clicked.connect(self._on_copy_api_key)
         # 微信在线巡检：开关/间隔立即生效，webhook 用防抖
         self.wx_health_check.toggled.connect(self._on_immediate_change)
         self.wx_health_interval_spin.valueChanged.connect(
@@ -11658,6 +11693,11 @@ class GlobalSettingsTab(QWidget):
             if self.settings.get("web_password_hash") else
             "尚未设置网页密码，请先设置后再启用网页控制"
         )
+        sess_idx = self.web_session_combo.findData(
+            int(self.settings.get("web_session_hours", 12) or 0))
+        self.web_session_combo.setCurrentIndex(sess_idx if sess_idx >= 0 else 0)
+        self.web_api_key_edit.setText(
+            str(self.settings.get("web_api_key", "") or ""))
 
         # 微信在线巡检
         self.wx_health_check.setChecked(
@@ -11952,6 +11992,9 @@ class GlobalSettingsTab(QWidget):
                 self.settings.get("web_password_hash", "") or ""),
             "web_password_salt": str(
                 self.settings.get("web_password_salt", "") or ""),
+            "web_session_hours": int(
+                self.web_session_combo.currentData() or 0),
+            "web_api_key": self.web_api_key_edit.text().strip(),
             # 微信在线巡检
             "wx_health_enabled": self.wx_health_check.isChecked(),
             "wx_health_webhook": self.wx_health_webhook_edit.text().strip(),
@@ -12017,6 +12060,26 @@ class GlobalSettingsTab(QWidget):
         except Exception:
             pass
         self.settings_changed.emit()
+
+    def _on_generate_api_key(self):
+        """生成 / 重置固定 API Key（外部程序免登录调用接口）。"""
+        key = secrets.token_urlsafe(24)
+        self.web_api_key_edit.setText(key)
+        try:
+            self.config_manager.save_global_settings(self._collect_settings())
+            self.settings = self.config_manager.load_global_settings()
+        except Exception as exc:
+            QMessageBox.warning(self, "保存失败", f"API Key 保存失败：{exc}")
+            return
+        self.settings_changed.emit()
+        self.web_api_key_edit.setToolTip("已生成，旧密钥立即失效；点「复制」可复制")
+
+    def _on_copy_api_key(self):
+        key = self.web_api_key_edit.text().strip()
+        if not key:
+            QMessageBox.information(self, "还没有 API Key", "请先点「生成 / 重置」")
+            return
+        QApplication.clipboard().setText(key)
 
     def set_web_status(self, text: str):
         """更新网页服务状态文字（由 MainWindow 调用）。"""
@@ -12554,7 +12617,6 @@ class MainWindow(QMainWindow):
             self._wx_health_timer = QTimer(self)
             self._wx_health_timer.setInterval(5000)
             self._wx_health_timer.timeout.connect(self._refresh_wx_health_label)
-            self._wx_health_timer.start()
             self._apply_wx_health_settings()
         except Exception as exc:
             logger.warning("初始化微信在线巡检失败: %s", exc)
@@ -12575,14 +12637,19 @@ class MainWindow(QMainWindow):
             minutes = 5
         if not enabled:
             monitor.stop()
+            self._wx_health_timer.stop()
             self.global_settings_tab.set_wx_health_status("微信巡检：未启用")
             return
         if not webhook:
             monitor.stop()
+            self._wx_health_timer.stop()
             self.global_settings_tab.set_wx_health_status(
                 "微信巡检：未填写企业微信 webhook，未启动")
             return
         monitor.start(minutes)
+        # 只在启用时用定时器刷新状态文字，平时不占事件循环
+        if not self._wx_health_timer.isActive():
+            self._wx_health_timer.start()
         self.global_settings_tab.set_wx_health_status(
             f"微信巡检：运行中（每 {minutes} 分钟检查一次）")
 
