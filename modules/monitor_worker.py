@@ -1204,7 +1204,9 @@ class MonitorWorker(QThread):
                 return False, f"{label}: {exc}"
             if not ok:
                 return False, f"{label}: {detail}"
-            self.emit(f"{prefix} 任务「{task.name}」企业微信已发送{label}")
+            # 图片降级为文件方式发送时，把原因落到日志里，方便排查
+            extra = f"（{detail}）" if detail and detail != "ok" else ""
+            self.emit(f"{prefix} 任务「{task.name}」企业微信已发送{label}{extra}")
         return True, "ok"
 
     def emit(self, msg: str) -> None:
