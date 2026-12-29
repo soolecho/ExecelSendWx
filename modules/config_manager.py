@@ -373,6 +373,13 @@ class ConfigManager:
         watch_minutes = max(1, min(60, watch_minutes))
         watch_default = bool(str(raw.get("agent_api_token", "") or "").strip())
 
+        # 微信在线巡检间隔：1-120 分钟，默认 5
+        try:
+            wx_health_minutes = int(raw.get("wx_health_interval_min", 5))
+        except (TypeError, ValueError):
+            wx_health_minutes = 5
+        wx_health_minutes = max(1, min(120, wx_health_minutes))
+
         # Agent 专属拟人节奏：仅作用于 Agent WeChat API 通道，与全局拟人节流独立
         ar = raw.get("agent_api_rhythm") or {}
         if not isinstance(ar, dict):
@@ -455,6 +462,12 @@ class ConfigManager:
             "web_password_salt": str(
                 raw.get("web_password_salt", "") or ""
             ).strip(),
+            # 微信在线巡检（进程 + 本地库可读性），异常/恢复时推企业微信
+            "wx_health_enabled": bool(raw.get("wx_health_enabled", False)),
+            "wx_health_webhook": str(
+                raw.get("wx_health_webhook", "") or ""
+            ).strip(),
+            "wx_health_interval_min": int(wx_health_minutes),
         }
 
     def load_global_settings(self):

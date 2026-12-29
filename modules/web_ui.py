@@ -154,6 +154,7 @@ main{padding:14px;max-width:920px;margin:0 auto}
     <button data-tab="send">手动发送</button>
     <button data-tab="schedule">定时任务</button>
     <button data-tab="monitor">监控任务</button>
+    <button data-tab="wechat">微信接口</button>
   </nav>
 
   <div id="gp" class="gp hidden">
@@ -302,6 +303,75 @@ main{padding:14px;max-width:920px;margin:0 auto}
           <button id="monRefresh" class="ghost">刷新</button>
         </div>
         <div id="monList"></div>
+      </div>
+    </section>
+
+    <!-- 微信接口 -->
+    <section id="tab-wechat" class="hidden">
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <h3 style="margin:0">微信接口</h3>
+          <button id="wxRefresh" class="ghost">刷新状态</button>
+        </div>
+        <div class="stat-grid">
+          <div class="stat"><div class="k">登录账号</div><div class="v" id="wxAccount">-</div></div>
+          <div class="stat"><div class="k">本地数据库</div><div class="v" id="wxReady">-</div></div>
+          <div class="stat"><div class="k">新消息监听</div><div class="v" id="wxListenState">未启动</div></div>
+          <div class="stat"><div class="k">已推送</div><div class="v" id="wxPushed">0</div></div>
+        </div>
+        <div class="muted small" id="wxHint">
+          首次读取需从微信进程提取密钥并解密本地库（几十秒），之后走缓存很快。
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>会话 / 群聊</h3>
+        <div class="row" style="margin-bottom:8px">
+          <input id="wxKeyword" class="grow" placeholder="按群名筛选，回车刷新">
+          <button id="wxLoadChats" class="ghost">刷新列表</button>
+        </div>
+        <div id="wxChatList" class="names"></div>
+      </div>
+
+      <div class="card">
+        <h3>最近消息 <span class="badge" id="wxChatTitle">未选择</span></h3>
+        <div id="wxMsgBox" class="logbox" style="max-height:300px">
+          在上面点「看消息」查看该群最近 30 条
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>发送测试</h3>
+        <label class="field"><span>目标（群名 / wxid / username，点「看消息」自动填入）</span>
+          <input id="wxSendChat" placeholder="例如：001即墨支撑服务中心大家庭"></label>
+        <label class="field"><span>文字（留空则只发文件）</span>
+          <textarea id="wxSendText" placeholder="要发送的文字"></textarea></label>
+        <div class="row">
+          <input type="file" id="wxSendFile" class="grow">
+          <button id="wxSendBtn" class="primary">发送</button>
+        </div>
+        <div class="muted small" id="wxSendInfo"></div>
+      </div>
+
+      <div class="card">
+        <h3>新消息回调</h3>
+        <label class="field"><span>监听会话（群名 / wxid，逗号分隔；留空=全部会话）</span>
+          <input id="wxListenChats" placeholder="例如：001即墨支撑服务中心大家庭, 006整改群"></label>
+        <div class="row">
+          <label class="field grow"><span>回调地址（留空=只记录不推送）</span>
+            <input id="wxCallback" placeholder="http://192.168.1.10:9000/wechat"></label>
+          <button id="wxListenStart" class="primary">开始</button>
+          <button id="wxListenStop" class="ghost">停止</button>
+        </div>
+        <div class="muted small">
+          新消息以 JSON（event / chat / message）POST 到回调地址，失败自动重试 3 次。
+          监控的群越多，单轮轮询越慢，建议只选需要的群。
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>接口清单（供外部程序调用）</h3>
+        <div class="muted small" id="wxApiDoc" style="white-space:pre-wrap;line-height:1.8"></div>
       </div>
     </section>
   </main>
@@ -471,13 +541,14 @@ main{padding:14px;max-width:920px;margin:0 auto}
     document.querySelectorAll("#tabs button").forEach(b => {
       b.classList.toggle("active", b.dataset.tab === name);
     });
-    ["status","send","schedule","monitor"].forEach(k => {
+    ["status","send","schedule","monitor","wechat"].forEach(k => {
       $("tab-" + k).classList.toggle("hidden", k !== name);
     });
     if (name === "status") refreshStatus();
     if (name === "send") loadProfiles();
     if (name === "schedule") loadSchedules();
     if (name === "monitor") loadMonitors();
+    if (name === "wechat"){ wxRefresh(); wxLoadChats(); }
   }
   document.querySelectorAll("#tabs button").forEach(b => {
     b.addEventListener("click", () => switchTab(b.dataset.tab));
@@ -1070,6 +1141,147 @@ main{padding:14px;max-width:920px;margin:0 auto}
   }
   $("monRefresh").addEventListener("click", loadMonitors);
 
+  /* ---------------- 微信接口 ---------------- */
+  function wxDoc(){
+    const b = location.origin;
+    $("wxApiDoc").textContent =
+      "鉴权：先 POST /api/login {\"password\":\"网页密码\"} 取 token，之后每个请求带请求头 X-Web-Token: <token>（或沿用 Cookie）。\n\n" +
+      "GET  " + b + "/api/wechat/status                              账号 / 就绪 / 监听状态\n" +
+      "GET  " + b + "/api/wechat/groups                              全部群聊（含成员数）\n" +
+      "GET  " + b + "/api/wechat/sessions?limit=100                  最近会话\n" +
+      "GET  " + b + "/api/wechat/messages?chat=群名&limit=50&offset=0 聊天记录（升序）\n" +
+      "GET  " + b + "/api/wechat/messages?chat=群名&since_seq=999     增量消息（配合轮询）\n" +
+      "POST " + b + "/api/wechat/send                                {\"chat\":\"群名\",\"text\":\"文字\",\"files\":[\"upload_id\"]}\n" +
+      "POST " + b + "/api/wechat/listen/start                        {\"chats\":[\"群名\"],\"callback_url\":\"http://...\",\"interval\":3}\n" +
+      "POST " + b + "/api/wechat/listen/stop                         {}\n" +
+      "POST " + b + "/api/upload?kind=attachment&filename=a.png      先上传图片/视频/文件（body 为二进制），返回 upload_id";
+  }
+
+  async function wxRefresh(){
+    try {
+      const d = await api("/api/wechat/status");
+      const acc = d.account || {};
+      $("wxAccount").textContent = acc.nick_name || acc.wxid || "-";
+      $("wxReady").textContent = d.ready ? "就绪" : (d.error ? "失败" : "初始化中…");
+      const ls = d.listen || {};
+      $("wxListenState").textContent = ls.running ? "运行中" : "未启动";
+      $("wxPushed").textContent = ls.pushed || 0;
+      if (d.error) $("wxHint").textContent = "初始化失败：" + d.error;
+      if (ls.running && ls.callback_url) $("wxCallback").value = ls.callback_url;
+      if (ls.running && ls.chats && ls.chats.length) $("wxListenChats").value = ls.chats.join(", ");
+    } catch(e){
+      $("wxHint").textContent = "状态获取失败：" + e.message;
+    }
+  }
+
+  async function wxLoadChats(){
+    const box = $("wxChatList");
+    box.textContent = "加载中…";
+    try {
+      const d = await api("/api/wechat/sessions?limit=200");
+      const kw = ($("wxKeyword").value || "").trim();
+      const items = (d.items || []).filter(s =>
+        !kw || (s.name || "").indexOf(kw) >= 0 || (s.username || "").indexOf(kw) >= 0);
+      box.innerHTML = "";
+      if (!items.length){ box.innerHTML = '<div class="muted small">没有匹配的会话</div>'; return; }
+      items.forEach(s => {
+        const row = document.createElement("div");
+        row.className = "list-item";
+        row.innerHTML =
+          '<div class="main"><div class="name">' + esc(s.name) + '</div>' +
+          '<div class="meta">' + esc(s.username) + (s.is_group ? " · 群聊" : "") + '</div></div>' +
+          '<button class="ghost">看消息</button>';
+        row.querySelector("button").addEventListener("click", () => wxShowMessages(s));
+        box.appendChild(row);
+      });
+    } catch(e){
+      box.textContent = "加载失败：" + e.message;
+    }
+  }
+
+  async function wxShowMessages(s){
+    $("wxChatTitle").textContent = s.name || s.username;
+    $("wxSendChat").value = s.username || s.name;
+    $("wxMsgBox").textContent = "加载中…（首次读取可能要等几十秒）";
+    try {
+      const d = await api("/api/wechat/messages?chat=" +
+        encodeURIComponent(s.username || s.name) + "&limit=30");
+      const box = $("wxMsgBox");
+      box.innerHTML = "";
+      if (!d.items || !d.items.length){ box.textContent = "（没有消息）"; return; }
+      d.items.forEach(it => {
+        const line = document.createElement("div");
+        line.className = "logline";
+        line.innerHTML = '<span class="t">' + esc((it.time || "").slice(5)) + '</span>' +
+          esc(it.sender ? (it.sender + "：") : "") + esc(it.content) +
+          ' <span class="muted small">[' + esc(it.type) + ']</span>';
+        box.appendChild(line);
+      });
+      box.scrollTop = box.scrollHeight;
+    } catch(e){
+      $("wxMsgBox").textContent = "读取失败：" + e.message;
+    }
+  }
+
+  $("wxRefresh").addEventListener("click", wxRefresh);
+  $("wxLoadChats").addEventListener("click", wxLoadChats);
+  $("wxKeyword").addEventListener("keydown", e => { if (e.key === "Enter") wxLoadChats(); });
+
+  $("wxSendBtn").addEventListener("click", async () => {
+    const chat = $("wxSendChat").value.trim();
+    if (!chat){ alert("请填写目标群名或 wxid"); return; }
+    const btn = $("wxSendBtn");
+    btn.disabled = true;
+    $("wxSendInfo").textContent = "发送中…（会短暂占用微信窗口）";
+    try {
+      const ids = [];
+      const file = $("wxSendFile").files[0];
+      if (file){
+        const buf = await file.arrayBuffer();
+        const up = await api("/api/upload?kind=attachment&filename=" +
+          encodeURIComponent(file.name), {
+            method:"POST",
+            headers:{"Content-Type":"application/octet-stream"},
+            body:buf
+          });
+        ids.push(up.upload_id);
+      }
+      const d = await postJSON("/api/wechat/send",
+        {chat:chat, text:$("wxSendText").value, files:ids});
+      $("wxSendInfo").textContent = "已发送：" +
+        (d.sent.text ? "文字 " : "") +
+        (d.sent.files ? ("文件 " + d.sent.files + " 个") : "");
+    } catch(e){
+      $("wxSendInfo").textContent = "发送失败：" + e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("wxListenStart").addEventListener("click", async () => {
+    const raw = $("wxListenChats").value.trim();
+    const chats = raw ? raw.split(/[,，\n]/).map(x => x.trim()).filter(Boolean) : [];
+    $("wxListenState").textContent = "启动中…";
+    try {
+      const d = await postJSON("/api/wechat/listen/start", {
+        chats: chats, callback_url: $("wxCallback").value.trim(), interval: 3
+      });
+      $("wxListenState").textContent = "运行中";
+      $("wxPushed").textContent = (d.listen || {}).pushed || 0;
+    } catch(e){
+      $("wxListenState").textContent = "未启动";
+      alert("启动失败：" + e.message);
+    }
+  });
+  $("wxListenStop").addEventListener("click", async () => {
+    try {
+      await postJSON("/api/wechat/listen/stop", {});
+      $("wxListenState").textContent = "未启动";
+    } catch(e){
+      alert("停止失败：" + e.message);
+    }
+  });
+
   /* ---------------- 定时刷新 ---------------- */
   function startTimers(){
     stopTimers();
@@ -1079,6 +1291,9 @@ main{padding:14px;max-width:920px;margin:0 auto}
     S.timers.logs = setInterval(() => {
       if (S.currentTab === "status") refreshLogs(false);
     }, 3000);
+    S.timers.wechat = setInterval(() => {
+      if (S.currentTab === "wechat") wxRefresh();
+    }, 5000);
     S.timers.progress = setInterval(refreshProgress, 1500);
   }
   function stopTimers(){
@@ -1089,6 +1304,7 @@ main{padding:14px;max-width:920px;margin:0 auto}
   /* ---------------- 启动 ---------------- */
   (async function boot(){
     try {
+      wxDoc();
       await api("/api/service");
       const st = await api("/api/status");
       showApp();

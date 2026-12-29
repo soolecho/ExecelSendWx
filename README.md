@@ -4,8 +4,47 @@
 内置定时调度器、托盘驻留、单实例锁、Nuitka standalone 打包与
 Inno Setup + Authenticode 自签名安装包发布流程。
 
-当前版本：**v1.9.42**（春风予Lu 自签名 SHA256 证书，指纹
+当前版本：**v1.9.43**（春风予Lu 自签名 SHA256 证书，指纹
 `191C64E4EC07377CA032878878D0A45F554C8146`）。
+
+## v1.9.43 更新内容
+
+- **新增微信 HTTP 接口**（供外部程序 / 机器人调用）：读群消息、发文字 / 图片 / 视频 / 文件、新消息回调。
+- **读消息直读微信 4.x 本地库**，不抢占窗口；**发送复用现有 UIA 通道**，与手动 / 定时 / 监控共用批次锁，不会互相抢微信窗口。
+- **鉴权复用网页控制密码**：`POST /api/login` 返回 `token`，之后请求带 `X-Web-Token: <token>` 即可（也支持原 Cookie 方式）。
+- **网页新增「微信接口」页**：会话 / 群列表、最近消息、发送测试、回调开关、接口清单。
+- **新增「微信在线巡检」**（全量设置 → 微信在线巡检）：定时检查微信进程与本地聊天库可读性，掉线 / 未登录推企业微信「掉线提醒」，恢复后再推「已恢复」；只读检测，不发任何微信消息。程序自身是否运行，可用外部轮询 `/api/wechat/status` 判断。
+- 首次读取需从微信进程提取密钥并解密本地库（约几十秒），之后走缓存。
+
+### 微信接口说明
+
+先在「全量设置」启用局域网网页控制并设置密码，接口地址为 `http://电脑IP:端口/api/wechat/...`。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/login` | `{"password":"网页密码"}` → `{"ok":true,"token":"..."}` |
+| GET | `/api/wechat/status` | 账号、数据库就绪状态、监听状态 |
+| GET | `/api/wechat/groups` | 全部群聊（群名、群号、成员数） |
+| GET | `/api/wechat/sessions?limit=100` | 最近会话 |
+| GET | `/api/wechat/messages?chat=群名&limit=50&offset=0` | 聊天记录（升序） |
+| GET | `/api/wechat/messages?chat=群名&since_seq=123` | 增量消息（供轮询） |
+| POST | `/api/wechat/send` | `{"chat":"群名","text":"文字","files":["upload_id"]}` |
+| POST | `/api/wechat/listen/start` | `{"chats":["群名"],"callback_url":"http://...","interval":3}` |
+| POST | `/api/wechat/listen/stop` | 停止监听 |
+| POST | `/api/upload?kind=attachment&filename=a.png` | 先上传图片 / 视频 / 文件（body 为二进制），返回 `upload_id` |
+
+新消息回调格式：
+
+```json
+{"event": "message",
+ "chat": {"username": "5661361168@chatroom", "name": "001即墨支撑服务中心大家庭"},
+ "message": {"type": "文本", "content": "内容", "sender": "张三",
+             "time": "2026-12-29 18:00:36", "sort_seq": 1798538436000},
+ "timestamp": 1798538460}
+```
+
+`chat` 支持群名或群号（wxid）任一形式；发送图片 / 视频 / 文件需先调上传接口拿 `upload_id`。
+监控的群越多，单轮轮询越慢，建议只选需要的群。
 
 ## v1.9.42 更新内容
 

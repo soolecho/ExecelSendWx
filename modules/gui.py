@@ -79,6 +79,7 @@ from modules.updater import (
 from modules import ui_theme
 from modules import ui_shell
 from modules.web_server import WebActions, WebBridge, WebService
+from modules.wechat_health import WeChatHealthMonitor
 
 
 # gui 模块自己的日志（Toast、定时触发/完成、跨线程信号等关键路径均需可追溯）
@@ -10944,6 +10945,8 @@ class GlobalSettingsTab(QWidget):
     glass_style_changed = pyqtSignal(str)
     # 「立即检测」Agent WeChat 在线状态（由 MainWindow 真正发起探测）
     agent_watch_now = pyqtSignal()
+    # 「立即检测」微信登录状态（由 MainWindow 真正发起巡检）
+    wx_health_now = pyqtSignal()
     # 请求打开局域网网页控制页面（由 MainWindow 用系统浏览器打开）
     web_open_requested = pyqtSignal()
 
@@ -11368,6 +11371,53 @@ class GlobalSettingsTab(QWidget):
         ui_theme.apply_tone(web_tip, "muted", small=True)
         wl.addWidget(web_tip)
 
+        # ---------------- 微信在线巡检 ----------------
+        wx_health_group = bar.add_section("🩺 微信在线巡检", collapsed=True)
+        main_layout.addWidget(wx_health_group)
+        whl = wx_health_group.contentLayout()
+
+        self.wx_health_check = QCheckBox(
+            "微信掉线/未登录时推送企业微信提醒（恢复后也推一条）")
+        self.wx_health_check.setToolTip(
+            "定时检查微信进程（Weixin.exe）与本地聊天库能否读取：\n"
+            "掉线或未登录 → 推一条「掉线提醒」；恢复正常 → 推一条「已恢复」。\n"
+            "只做只读检测，不发送任何微信消息，不会触发风控。"
+        )
+        whl.addWidget(self.wx_health_check)
+
+        wh_row = QHBoxLayout()
+        wh_row.addWidget(QLabel("企业微信 webhook："))
+        self.wx_health_webhook_edit = QLineEdit()
+        self.wx_health_webhook_edit.setPlaceholderText(
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...")
+        wh_row.addWidget(self.wx_health_webhook_edit, 1)
+        whl.addLayout(wh_row)
+
+        wh_interval_row = QHBoxLayout()
+        wh_interval_row.addWidget(QLabel("巡检间隔："))
+        self.wx_health_interval_spin = QSpinBox()
+        self.wx_health_interval_spin.setRange(1, 120)
+        self.wx_health_interval_spin.setSuffix(" 分钟")
+        self.wx_health_interval_spin.setFixedWidth(96)
+        wh_interval_row.addWidget(self.wx_health_interval_spin)
+        self.wx_health_now_btn = QPushButton("立即检测")
+        wh_interval_row.addWidget(self.wx_health_now_btn)
+        wh_interval_row.addStretch(1)
+        whl.addLayout(wh_interval_row)
+
+        self.wx_health_status_label = QLabel("微信巡检：未启用")
+        self.wx_health_status_label.setWordWrap(True)
+        ui_theme.apply_tone(self.wx_health_status_label, "muted", small=True)
+        whl.addWidget(self.wx_health_status_label)
+
+        wx_health_tip = QLabel(
+            "巡检只看两个东西：微信进程在不在、本地聊天库能不能读。\n"
+            "程序本身是否在运行，可用外部程序轮询网页接口 /api/wechat/status 判断。"
+        )
+        wx_health_tip.setWordWrap(True)
+        ui_theme.apply_tone(wx_health_tip, "muted", small=True)
+        whl.addWidget(wx_health_tip)
+
         # ---------------- 待机与空闲 ----------------
         standby_group = bar.add_section("🌙 待机与空闲", collapsed=True)
         main_layout.addWidget(standby_group)
@@ -11431,6 +11481,13 @@ class GlobalSettingsTab(QWidget):
         self.web_port_spin.valueChanged.connect(self._on_debounced_change)
         self.web_pwd_save_btn.clicked.connect(self._on_save_web_password)
         self.web_open_btn.clicked.connect(self.web_open_requested.emit)
+        # 微信在线巡检：开关/间隔立即生效，webhook 用防抖
+        self.wx_health_check.toggled.connect(self._on_immediate_change)
+        self.wx_health_interval_spin.valueChanged.connect(
+            self._on_debounced_change)
+        self.wx_health_webhook_edit.editingFinished.connect(
+            self._on_debounced_change)
+        self.wx_health_now_btn.clicked.connect(self.wx_health_now.emit)
 
         self._load_to_ui()
         self._loading = False
@@ -11438,7 +11495,7 @@ class GlobalSettingsTab(QWidget):
         # 供手风琴 / 窗口弹性与左侧导航统一遍历
         self._collapsible_groups = [
             theme_group, rhythm_group, at_group, map_group, notification_group,
-            agent_group, web_group, standby_group
+            agent_group, web_group, wx_health_group, standby_group
         ]
         self.theme_group = theme_group
         self.rhythm_group = rhythm_group
@@ -11456,6 +11513,7 @@ class GlobalSettingsTab(QWidget):
             ("notification", "任务通知", [notification_group]),
             ("agent_api", "Agent WeChat", [agent_group]),
             ("web", "网页控制", [web_group]),
+            ("wx_health", "微信巡检", [wx_health_group]),
             ("standby", "待机与空闲", [standby_group]),
         ]
         # 右侧顶部小节按钮的分组展示
@@ -11467,6 +11525,7 @@ class GlobalSettingsTab(QWidget):
                         ("notification", "任务通知"),
                         ("agent_api", "Agent WeChat"),
                         ("web", "网页控制"),
+                        ("wx_health", "微信巡检"),
                         ("standby", "待机与空闲")]),
         ]
 
@@ -11599,6 +11658,17 @@ class GlobalSettingsTab(QWidget):
             if self.settings.get("web_password_hash") else
             "尚未设置网页密码，请先设置后再启用网页控制"
         )
+
+        # 微信在线巡检
+        self.wx_health_check.setChecked(
+            bool(self.settings.get("wx_health_enabled", False)))
+        self.wx_health_webhook_edit.setText(
+            str(self.settings.get("wx_health_webhook", "") or ""))
+        try:
+            wx_minutes = int(self.settings.get("wx_health_interval_min", 5))
+        except (TypeError, ValueError):
+            wx_minutes = 5
+        self.wx_health_interval_spin.setValue(max(1, min(120, wx_minutes)))
 
     @staticmethod
     def _fmt_mapping_name(name):
@@ -11882,6 +11952,11 @@ class GlobalSettingsTab(QWidget):
                 self.settings.get("web_password_hash", "") or ""),
             "web_password_salt": str(
                 self.settings.get("web_password_salt", "") or ""),
+            # 微信在线巡检
+            "wx_health_enabled": self.wx_health_check.isChecked(),
+            "wx_health_webhook": self.wx_health_webhook_edit.text().strip(),
+            "wx_health_interval_min": int(
+                self.wx_health_interval_spin.value()),
         }
 
     def _on_save_web_password(self):
@@ -11947,6 +12022,13 @@ class GlobalSettingsTab(QWidget):
         """更新网页服务状态文字（由 MainWindow 调用）。"""
         try:
             self.web_status_label.setText(text)
+        except Exception:
+            pass
+
+    def set_wx_health_status(self, text: str):
+        """更新微信在线巡检状态文字（由 MainWindow 调用）。"""
+        try:
+            self.wx_health_status_label.setText(text)
         except Exception:
             pass
 
@@ -12453,6 +12535,86 @@ class MainWindow(QMainWindow):
         # ---- 局域网网页控制服务（内置 HTTP，仅监听局域网）----
         self._init_web_service()
 
+        # ---- 微信在线巡检（掉线/未登录时推企业微信）----
+        self._wx_health = None
+        self._init_wx_health()
+
+    # ------------------------- 微信在线巡检 -------------------------
+    def _init_wx_health(self):
+        """按全局设置启动微信登录状态巡检；未启用时保持停止。"""
+        try:
+            self._wx_health = WeChatHealthMonitor(
+                lambda: (self.web_service.wechat
+                         if getattr(self, "web_service", None) else None),
+                self.config_manager.load_global_settings)
+            self.global_settings_tab.settings_changed.connect(
+                self._apply_wx_health_settings)
+            self.global_settings_tab.wx_health_now.connect(
+                self._run_wx_health_now)
+            self._wx_health_timer = QTimer(self)
+            self._wx_health_timer.setInterval(5000)
+            self._wx_health_timer.timeout.connect(self._refresh_wx_health_label)
+            self._wx_health_timer.start()
+            self._apply_wx_health_settings()
+        except Exception as exc:
+            logger.warning("初始化微信在线巡检失败: %s", exc)
+
+    def _apply_wx_health_settings(self):
+        monitor = getattr(self, "_wx_health", None)
+        if monitor is None:
+            return
+        try:
+            settings = self.config_manager.load_global_settings()
+        except Exception:
+            return
+        enabled = bool(settings.get("wx_health_enabled", False))
+        webhook = str(settings.get("wx_health_webhook", "") or "").strip()
+        try:
+            minutes = int(settings.get("wx_health_interval_min", 5) or 5)
+        except (TypeError, ValueError):
+            minutes = 5
+        if not enabled:
+            monitor.stop()
+            self.global_settings_tab.set_wx_health_status("微信巡检：未启用")
+            return
+        if not webhook:
+            monitor.stop()
+            self.global_settings_tab.set_wx_health_status(
+                "微信巡检：未填写企业微信 webhook，未启动")
+            return
+        monitor.start(minutes)
+        self.global_settings_tab.set_wx_health_status(
+            f"微信巡检：运行中（每 {minutes} 分钟检查一次）")
+
+    def _run_wx_health_now(self):
+        monitor = getattr(self, "_wx_health", None)
+        if monitor is None:
+            return
+        self.global_settings_tab.set_wx_health_status("微信巡检：检测中…")
+
+        def _work():
+            try:
+                monitor.check_now()
+            except Exception as exc:
+                logger.warning("微信巡检检测失败: %s", exc)
+
+        threading.Thread(
+            target=_work, name="wx-health-now", daemon=True).start()
+
+    def _refresh_wx_health_label(self):
+        monitor = getattr(self, "_wx_health", None)
+        if monitor is None:
+            return
+        snap = monitor.snapshot()
+        if not snap["running"] or not snap["checked_at"]:
+            return
+        checked = time.strftime("%H:%M:%S", time.localtime(snap["checked_at"]))
+        if snap["ok"]:
+            text = f"微信巡检：最近检测 {checked} · 微信在线"
+        else:
+            text = f"微信巡检：最近检测 {checked} · 异常：{snap['reason']}"
+        self.global_settings_tab.set_wx_health_status(text)
+
     # ------------------------- 局域网网页控制 -------------------------
     def _init_web_service(self):
         """创建网页服务对象，并按当前全局设置决定是否随程序启动。"""
@@ -12538,6 +12700,12 @@ class MainWindow(QMainWindow):
         try:
             if self.web_bridge is not None:
                 self.web_bridge.shutdown()
+        except Exception:
+            pass
+        try:
+            if self.web_service is not None:
+                # 先停微信接口监听线程，再关 HTTP 服务
+                self.web_service.wechat.shutdown()
         except Exception:
             pass
         try:
@@ -14800,6 +14968,12 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(100, self._poll_worker_shutdown)
 
     def _request_worker_stop(self):
+        # 停止微信在线巡检（后台线程）
+        try:
+            if getattr(self, "_wx_health", None) is not None:
+                self._wx_health.stop()
+        except Exception:
+            pass
         # 停止局域网网页控制服务（先让挂起请求返回，再关监听）
         self._shutdown_web_service()
         # 停止 Agent WeChat 掉线探测（等待当前一次只读请求结束，避免线程被销毁）

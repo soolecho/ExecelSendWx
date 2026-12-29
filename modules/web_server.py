@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, urlparse
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from . import web_ui
+from .wechat_api import WeChatApiError, WeChatGateway
 
 logger = logging.getLogger("ExcelSendWx.web")
 
@@ -692,6 +693,8 @@ class WebService:
             os.makedirs(self._upload_dir, exist_ok=True)
         except OSError:
             self._upload_dir = tempfile.mkdtemp(prefix="esw_web_")
+        # 微信 HTTP 接口（读群消息 / 发文字图片视频 / 新消息回调），懒加载
+        self.wechat = WeChatGateway()
 
     # ---------------- 生命周期 ----------------
     @property
@@ -1038,8 +1041,15 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         raw = self.headers.get("Cookie", "") or ""
         for part in raw.split(";"):
             key, _, value = part.strip().partition("=")
-            if key == SESSION_COOKIE:
+            if key == SESSION_COOKIE and value.strip():
                 return value.strip()
+        # 供外部程序调用：支持请求头携带登录令牌（登录接口会一并返回 token）
+        token = (self.headers.get("X-Web-Token") or "").strip()
+        if token:
+            return token
+        auth = (self.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
         return ""
 
     def _require_auth(self) -> bool:
@@ -1127,8 +1137,13 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
                     lambda: self.service.actions.job(job_id), timeout=10)
                 self._send_json(data)
                 return
+            if path.startswith("/api/wechat/"):
+                self._handle_wechat_get(path, query)
+                return
             self._send_json({"ok": False, "error": "未知接口"}, 404)
         except WebError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, exc.status)
+        except WeChatApiError as exc:
             self._send_json({"ok": False, "error": str(exc)}, exc.status)
         except Exception as exc:
             logger.exception("web GET 处理异常")
@@ -1196,14 +1211,79 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/monitor/"):
                 self._handle_monitor(path)
                 return
+            if path.startswith("/api/wechat/"):
+                self._handle_wechat_post(path)
+                return
             self._send_json({"ok": False, "error": "未知接口"}, 404)
         except WebError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, exc.status)
+        except WeChatApiError as exc:
             self._send_json({"ok": False, "error": str(exc)}, exc.status)
         except Exception as exc:
             logger.exception("web POST 处理异常")
             self._send_json({"ok": False, "error": f"服务器错误：{exc}"}, 500)
 
     # ---------------- 各接口实现 ----------------
+    # ---------------- 微信 HTTP 接口 ----------------
+    def _handle_wechat_get(self, path: str, query: dict):
+        """微信读接口：状态 / 群列表 / 会话 / 聊天记录 / 监听状态。"""
+        gw = self.service.wechat
+
+        def arg(name: str, default: str = "") -> str:
+            return (query.get(name) or [default])[0]
+
+        if path == "/api/wechat/status":
+            self._send_json(gw.status())
+            return
+        if path == "/api/wechat/groups":
+            self._send_json(gw.groups())
+            return
+        if path == "/api/wechat/sessions":
+            self._send_json(gw.sessions(arg("limit", "100")))
+            return
+        if path == "/api/wechat/messages":
+            since_seq = arg("since_seq", "")
+            self._send_json(gw.messages(
+                arg("chat"), arg("limit", "50"), arg("offset", "0"),
+                since_seq or None))
+            return
+        if path == "/api/wechat/listen":
+            self._send_json({"ok": True, "listen": gw.listen_status()})
+            return
+        self._send_json({"ok": False, "error": "未知接口"}, 404)
+
+    def _handle_wechat_post(self, path: str):
+        """微信写接口：发送 / 开始监听 / 停止监听。"""
+        gw = self.service.wechat
+        if path == "/api/wechat/send":
+            body = self._read_json()
+            paths = []
+            raw_files = body.get("files") or []
+            if isinstance(raw_files, str):
+                raw_files = [raw_files]
+            for upload_id in raw_files:
+                info = self.service.get_upload(str(upload_id))
+                if info is None:
+                    raise WebError("上传文件已过期，请重新上传")
+                paths.append(info["path"])
+            self._send_json(gw.send(
+                str(body.get("chat", "") or ""),
+                str(body.get("text", "") or ""), paths))
+            return
+        if path == "/api/wechat/listen/start":
+            body = self._read_json()
+            chats = body.get("chats") or []
+            if isinstance(chats, str):
+                chats = [chats]
+            self._send_json(gw.listen_start(
+                chats, str(body.get("callback_url", "") or ""),
+                body.get("interval", 2.0)))
+            return
+        if path == "/api/wechat/listen/stop":
+            self._send_json(gw.listen_stop())
+            return
+        self._send_json({"ok": False, "error": "未知接口"}, 404)
+
     def _handle_login(self):
         data = self._read_json()
         password = str(data.get("password", "") or "")
@@ -1211,7 +1291,8 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         cookie = (
             f"{SESSION_COOKIE}={token}; Path=/; Max-Age={SESSION_TTL_SEC}; "
             "HttpOnly; SameSite=Lax")
-        self._send_json({"ok": True}, cookie=cookie)
+        # token 同时返回给调用方，外部程序可用请求头 X-Web-Token 免 Cookie 调用
+        self._send_json({"ok": True, "token": token}, cookie=cookie)
 
     def _handle_upload(self, query):
         filename = (query.get("filename") or ["upload.xlsx"])[0]
