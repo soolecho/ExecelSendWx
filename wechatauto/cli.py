@@ -54,6 +54,24 @@ def _die(msg, code=1):
     return code
 
 
+def _verify_opts(p):
+    """发完回读数据库那条路的两个可调项（不传就用 WxParam 的默认值）。"""
+    p.add_argument("--verify-interval", type=float,
+                   help="回读轮询间隔秒，默认 1.0")
+    p.add_argument("--verify-timeout", type=float,
+                   help="回读等待上限秒，默认 8.0（设 0 = 只读一次）")
+    return p
+
+
+def _apply_verify_interval(args):
+    from wechatauto.param import WxParam
+    if getattr(args, "verify_interval", None) is not None:
+        WxParam.DB_VERIFY_INTERVAL = args.verify_interval
+    if getattr(args, "verify_timeout", None) is not None:
+        WxParam.DB_VERIFY_TIMEOUT = args.verify_timeout
+    return WxParam
+
+
 def _db():
     from wechatauto import WeChatDB
     try:
@@ -225,6 +243,7 @@ def cmd_export(args):
 def cmd_send(args):
     if not (args.text or args.file or args.image):
         return _die("要发东西：`send 你好 --to 文件传输助手`，或 --file / --image")
+    _apply_verify_interval(args)
     from wechatauto.guia import quick_send, quick_send_file, quick_send_image
     db = _db()
     _user, display = resolve_chat(db, args.to or "filehelper")
@@ -242,21 +261,27 @@ def cmd_send(args):
 def cmd_images(args):
     db = _db()
     user, display = resolve_chat(db, args.chat)
-    from wechatauto.media import MediaDownloader
-    md = MediaDownloader(db, save_dir=args.out)
-    if not md.detect_image_key():
-        return _die("拿不到图片 AES 密钥：在微信里点开任意一张图片，让它驻留内存几秒"
-                    "后重跑（`doctor` 会显示当前状态）")
+    from wechatauto.media import ImageKeyUnavailable, MediaDownloader
+    md = MediaDownloader(db, save_dir=args.out, image_key_scan_timeout=8.0)
     rows = db.get_image_rows(user, limit=args.limit) or []
     got = miss = bad = 0
     for r in rows:
-        lid = r.get("local_id")
-        if args.original:
-            # 驱动真实界面去要原件：会点气泡、可能弹预览窗，走完一轮才回。
-            out = md.download_image_original(user, lid, save_dir=args.out,
-                                             chat_name=display)
-        else:
-            out = md.download_image(user, lid, save_dir=args.out, tier=args.tier)
+        lid, shard = r["local_id"], r.get("shard")
+        try:
+            if args.original:
+                out = md.download_image_original(user, lid, save_dir=args.out,
+                                                 chat_name=display, shard=shard)
+            else:
+                out = md.download_image(user, lid, save_dir=args.out,
+                                        tier=args.tier, shard=shard)
+        except ImageKeyUnavailable:
+            out = None
+            if not args.original and args.tier is None:
+                out = md.save_visible_image(user, lid, display, save_dir=args.out, shard=shard)
+            if not out:
+                bad += 1
+                print("  · local_id=%s 未取得图片密钥，未导出" % lid)
+                continue
         if out:
             got += 1
             print("  ✓ %s" % out)
@@ -264,14 +289,14 @@ def cmd_images(args):
             bad += 1
         else:
             miss += 1
-            st = md.image_status(user, lid)
+            st = md.image_status(user, lid, shard=shard)
             print("  · local_id=%s 本机档位=%s reason=%s"
                   % (lid, st.get("tiers"), st.get("reason")))
     print("%s：%d 张已存 / %d 张本机没有 / %d 张没拿到"
           % (display or user, got, miss, bad))
     if miss and not args.original:
         print("提示：本机没有的那些，加 --original 会驱动微信界面去下载（会真的动你的微信窗口）")
-    return 0
+    return 1 if bad else 0
 
 
 def cmd_listen(args):
@@ -333,8 +358,21 @@ def cmd_moments(args):
 def cmd_forward(args):
     """右键「转发」一条消息，分别发给指定人或整个标签（默认只预演）。"""
     from wechatauto.wx import WeChat
+    _apply_verify_interval(args)
     wx = WeChat()
     dry = not args.go
+    if args.fav:
+        who = [w.strip() for w in (args.to or "").replace("，", ",").split(",")
+               if w.strip()]
+        if not who:
+            return _die("转发给谁？--to 名字1,名字2")
+        r = wx.ForwardFavorite(who, match=args.match, index=args.index,
+                               scroll=args.scroll,
+                               dry_run=dry, chunk=args.chunk,
+                               verify=not args.no_verify)
+        print("[%s] %s" % (r["status"], r.get("message")))
+        _print_forward_data(r, dry)
+        return 0 if r["status"] == "成功" else 1
     if args.label:
         r = wx.ForwardToLabel(args.label, chat=args.chat, match=args.match,
                               text=args.text,
@@ -350,6 +388,11 @@ def cmd_forward(args):
                               dry_run=dry, chunk=args.chunk,
                               verify=not args.no_verify)
     print("[%s] %s" % (r["status"], r.get("message")))
+    _print_forward_data(r, dry)
+    return 0 if r["status"] == "成功" else 1
+
+
+def _print_forward_data(r, dry):
     data = r.get("data") or {}
     if data.get("seed"):
         print("  先发给：%s（原件）" % data["seed"])
@@ -368,12 +411,87 @@ def cmd_forward(args):
                                         for x in got[:20])))
     if dry and r["status"] == "成功":
         print("  （预演：一条都没发出去。加 --go 才真发）")
+
+
+def cmd_remark(args):
+    """改联系人备注：通讯录 → 点开联系人 → 资料页「更多」→「设置备注和标签」。
+
+    界面路径与「标签」同族（共用 LabelOps 的脚手架），实现在 wechatauto.remark。
+    """
+    from wechatauto.wx import WeChat
+    if not (args.contact or "").strip():
+        print("要改谁？`备注 小明 --to 新备注`；只想看路径通不通：`备注 小明 --probe`")
+        return 2
+    wx = WeChat()
+    if getattr(args, "probe", False):
+        r = wx.ProbeRemark(args.contact.strip())
+    elif getattr(args, "clear", False):
+        r = wx.RenameMember(args.contact.strip(), "", allow_empty=True,
+                            verify=not getattr(args, "no_verify", False))
+    else:
+        new = (args.to or "").strip()
+        if not new:
+            print("要改成什么？--to \"新备注\"（清空备注用 --clear）")
+            return 2
+        r = wx.RenameMember(args.contact.strip(), new,
+                            verify=not getattr(args, "no_verify", False))
+    print("[%s] %s" % (r["status"], r.get("message")))
+    data = r.get("data") or {}
+    if data.get("who"):
+        print("  联系人：%s" % data["who"])
+    if data.get("before") not in (None, ""):
+        print("  原备注：%s" % data["before"])
+    if data.get("fields"):
+        f = data["fields"] or {}
+        print("  编辑窗：输入框=%s 当前备注=%r 按钮=%s"
+              % (f.get("remark_edit"), f.get("current"), f.get("buttons")))
+    for step, res in (data.get("steps") or []):
+        print("  %-18s %s" % (step, res.get("reason") if isinstance(res, dict) else res))
+    if data.get("reason"):
+        print("  细节：%s" % data["reason"])
+    return 0 if r["status"] == "成功" else 1
+
+
+def cmd_groupfriend(args):
+    """群成员加好友：打开群 → 聊天信息 → 搜索成员 → 添加到通讯录 → 发送。
+
+    ``--dry-run`` / ``--probe`` 只走到资料卡看按钮，不点「添加到通讯录」。
+    """
+    members = [x.strip() for x in (args.members or "").split(",") if x.strip()]
+    if not members and (args.member or "").strip():
+        members = [args.member.strip()]
+    if not (args.group or "").strip() or not members:
+        print("要加谁？`加好友 群名 成员名` 或 `加好友 群名 --members 小明,小红`")
+        return 2
+    from wechatauto.wx import WeChat          # 只有真要驱动界面时才 import
+    r = WeChat().AddFriendFromGroup(
+        args.group.strip(), members=members, message=args.message,
+        dry_run=bool(args.dry_run or args.probe))
+    print("[%s] %s" % (r["status"], r.get("message")))
+    data = r.get("data") or {}
+    for x in data.get("results") or []:
+        name = x.get("member") or x.get("selected") or "?"
+        reason = x.get("reason") or ""
+        extra = ""
+        if reason == "already-friend":
+            extra = "（已是好友，未点添加）"
+        elif x.get("sent"):
+            extra = "（已点发送）"
+        elif x.get("add"):
+            extra = "（可添加，dry-run 未点）"
+        rows = x.get("results") or []
+        print("  %-20s %s%s" % (name, reason, extra))
+        if rows:
+            print("      搜索结果（按屏幕顺序）：%s" % " / ".join(rows[:5]))
+        if x.get("selected"):
+            print("      选中第 1 行：%s" % x["selected"])
     return 0 if r["status"] == "成功" else 1
 
 
 def cmd_labels(args):
     """通讯录标签：列表走库（不碰窗口），建/加/移走界面。"""
     action = args.action
+    _apply_verify_interval(args)
     if action == "list":
         if getattr(args, "ui", False):
             from wechatauto.wx import WeChat      # 只有真要驱动界面时才 import
@@ -421,9 +539,13 @@ def cmd_labels(args):
     elif action == "rename":
         new = (args.to or "").strip()
         if not new:
-            print("改名要给新名字：--label 老名 --to 新名")
+            print("改名要给新名字：--label 老名 --to 新名（标签）或 --contact + --to（备注）")
             return 2
-        r = wx.RenameLabel(args.label, new)
+        # 有 contact 参数时是改备注，没给就是重命名标签
+        if getattr(args, "contact", None):
+            r = wx.RenameMember(args.contact, new)
+        else:
+            r = wx.RenameLabel(args.label, new)
     else:
         members = [m for m in (args.members or "").replace("，", ",").split(",")
                    if m.strip()]
@@ -517,13 +639,14 @@ def build_parser():
     s.add_argument("--file")
     s.add_argument("--image")
     s.add_argument("--verify", action="store_true", help="发完回读数据库确认")
+    _verify_opts(s)
 
     s = add("images", cmd_images, "下载某个会话的图片")
     s.add_argument("chat")
     s.add_argument("--limit", type=int, default=50)
     s.add_argument("--out", help="保存目录（默认库里的 DEFAULT_SAVE_PATH）")
     s.add_argument("--tier", choices=["original", "full", "best", "mid", "thumb"],
-                   help="本机有哪一档给哪一档；不传 = 旧行为")
+                   help="只读取指定的本机档位；省略时若未取得密钥，可从当前会话的微信预览窗保存可见图片")
     s.add_argument("--original", action="store_true",
                    help="本机没有原件就驱动微信界面去下载（真的会动你的窗口）")
 
@@ -538,15 +661,17 @@ def build_parser():
     s.add_argument("--json", action="store_true")
 
     s = add("labels", cmd_labels,
-            "通讯录标签：list/members 读，create/add/remove/delete 改，send 批量发")
+            "通讯录标签：list/members 读，create/add/remove/delete/rename 改，send 批量发")
     s.add_argument("action",
                    choices=["list", "create", "add", "remove", "delete", "rename",
                             "members", "send", "probe"],
                    nargs="?", default="list",
                    help="list=只看有哪些标签（不动窗口）；members=列某标签的全部成员；"
-                        "send=按标签群发；probe=走一遍路径报哪步断")
+                        "send=按标签群发；probe=走一遍路径报哪步断；"
+                        "rename=重命名标签 / 备注=改联系人昵称（见下）")
     s.add_argument("--label", help="标签名（除 list 外都要给）")
-    s.add_argument("--to", help="rename 的新名字")
+    s.add_argument("--to", help="rename 的新名字（或备注的 --contact + --to）")
+    s.add_argument("--contact", help="改备注时指定联系人（与 --to 配合使用）")
     s.add_argument("--ui", action="store_true",
                    help="list 时读管理窗左栏（是准数，还带人数，但会动窗口）；"
                         "不给就只读库")
@@ -557,14 +682,22 @@ def build_parser():
     s.add_argument("--go", action="store_true", help="send 时真的发出去")
     s.add_argument("--limit", type=int, help="members/send 最多几个人")
     s.add_argument("--dump", help="probe 时把每步可见的控件名写到这个目录")
+    _verify_opts(s)
 
     s = add("forward", cmd_forward,
             "右键「转发」一条消息：分别发给指定人或整个标签（默认只预演）")
     s.add_argument("--text", help="正文：给了就先发给名单里第一个人，再把这条转发给剩下的")
     s.add_argument("--to", help="逗号分隔的收件人，例：文件传输助手,送你挖银子")
     s.add_argument("--label", help="按标签转发：标签名（收件人=该标签全部成员）")
+    s.add_argument("--fav", action="store_true",
+                   help="转发收藏：点左侧「收藏」→ 右键一条收藏 → 转发"
+                        "（条目用 --match 或 --index 定位，--chat 无效）")
+    s.add_argument("--index", type=int, default=0,
+                   help="（--fav）取可视区第几条完整露出的收藏，默认 0")
+    s.add_argument("--scroll", type=int, default=0,
+                   help="（--fav）先在收藏列表上滚几格再找，负数向上")
     s.add_argument("--chat", help="在哪个会话里右键；不给就用当前打开的会话")
-    s.add_argument("--match", help="按文字定位那一条消息；不给就右键最新一条")
+    s.add_argument("--match", help="按文字定位那一条消息/收藏；不给就右键最新一条/第一条")
     s.add_argument("--chunk", type=int, help="一个转发窗勾几个人（默认 9）")
     s.add_argument("--limit", type=int, help="按标签时最多转发给几个人")
     s.add_argument("--dry-run", action="store_true",
@@ -572,6 +705,25 @@ def build_parser():
     s.add_argument("--go", action="store_true", help="真的发出去")
     s.add_argument("--no-verify", action="store_true",
                    help="发完不回读每个人的会话确认（默认回读）")
+    _verify_opts(s)
+
+    s = add("remark", cmd_remark, "改联系人备注（会驱动微信窗口）")
+    s.add_argument("contact", nargs="?", help="联系人显示名（通讯录左栏里的名字）")
+    s.add_argument("--to", help="新备注")
+    s.add_argument("--probe", action="store_true",
+                   help="只走一遍路径并打开编辑窗，随即关掉（不写任何东西）")
+    s.add_argument("--clear", action="store_true", help="清空这个联系人的备注")
+    s.add_argument("--no-verify", action="store_true", help="改完不回读数据库确认")
+
+    s = add("addfriend", cmd_groupfriend,
+            "群成员加好友：打开群 → 聊天信息 → 搜索成员 → 添加到通讯录 → 发送")
+    s.add_argument("group", help="群名（界面显示名）")
+    s.add_argument("member", nargs="?", help="成员名（群昵称/备注/昵称）")
+    s.add_argument("--members", help="逗号分隔的多个成员名")
+    s.add_argument("--message", help="好友申请留言；不给就用微信默认文案")
+    s.add_argument("--dry-run", action="store_true",
+                   help="只走到资料卡看能否添加/是否已是好友，不点「添加到通讯录」")
+    s.add_argument("--probe", action="store_true", help="同 --dry-run")
     return p
 
 
@@ -590,6 +742,9 @@ ALIASES = {
     "朋友圈": "moments",
     "标签": "labels", "打标签": "labels", "设标签": "labels",
     "转发": "forward", "转给": "forward",
+    "收藏转发": "forward", "转收藏": "forward",
+    "备注": "remark", "改备注": "remark", "设置备注和标签": "remark",
+    "加好友": "addfriend", "加群友": "addfriend", "群加好友": "addfriend",
 }
 
 _MENU = (
@@ -603,6 +758,8 @@ _MENU = (
     ("8", "体检：账号 / 密钥 / 控件树", "doctor"),
     ("9", "通讯录标签：看/建标签、给标签批量加移成员（会驱动微信窗口）", "labels"),
     ("10", "右键转发一条消息：发给指定人或整个标签（先预演）", "forward"),
+    ("11", "改联系人备注（通讯录 → 资料页 → 设置备注和标签）", "remark"),
+    ("12", "群成员加好友（群 → 聊天信息 → 搜索成员 → 添加到通讯录）", "addfriend"),
     ("0", "退出", None),
 )
 
@@ -724,6 +881,21 @@ def menu():
                         rc = int(a.func(a) or 0)
                     else:
                         print("没确认，这次只到预演为止。")
+            elif cmd == "addfriend":
+                grp = _ask("群名（界面显示名）：").strip()
+                ms = _ask("成员名，逗号分隔（例：小明,小红）：").strip()
+                if not grp or not ms:
+                    continue
+                argv = ["addfriend", grp, "--members", ms, "--dry-run"]
+                a = p.parse_args(argv)
+                rc = int(a.func(a) or 0)
+                if rc == 0:
+                    if _ask("上面只打开资料卡看了按钮，没点添加。确认加好友？(y=加)："
+                            ).strip().lower() in ("y", "yes"):
+                        a = p.parse_args(["addfriend", grp, "--members", ms])
+                        rc = int(a.func(a) or 0)
+                    else:
+                        print("没确认，这次只到勘察为止。")
             else:
                 chat, keep = _pick_chat(db, keep)
                 if not chat:

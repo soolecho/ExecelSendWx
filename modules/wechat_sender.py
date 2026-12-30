@@ -520,6 +520,18 @@ class WeChatSender:
             time.sleep(0.05)
             _send_key(VK_ESC, key_up=True)
             time.sleep(0.15)
+            # 微信主窗在没有弹层时按 Esc 会"收进托盘"（窗口被隐藏）。隐藏后后续的
+            # UIA 定位/鼠标点击全部落空，比原来那个小毛病更糟——按完检查一次，被
+            # 隐藏就恢复显示。
+            try:
+                import win32con
+                if (not win32gui.IsWindowVisible(hwnd)) or win32gui.IsIconic(hwnd):
+                    win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+                    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                    win32gui.BringWindowToTop(hwnd)
+                    time.sleep(0.2)
+            except Exception:
+                pass
             self._invalidate_chatinfo_cache()
         except Exception:
             pass
@@ -1306,6 +1318,9 @@ class WeChatSender:
         self._normalize_wechat_window()
 
         def attempt_once(allow_reconnect: bool) -> bool:
+            # 切换全部失败时会走到下面的失败日志，那里要读 current_chat；
+            # 不在开头初始化就是 UnboundLocalError（三个分支都没赋过值时）。
+            current_chat = ""
             try:
                 if first_send:
                     self.log(f"首次发送，确保微信窗口激活...")

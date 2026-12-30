@@ -19,9 +19,11 @@
 from __future__ import annotations
 
 import ctypes
+import array
 import glob
 import hashlib
 import hmac as hmac_mod
+import base64
 import json
 import os
 import queue
@@ -35,14 +37,14 @@ import threading
 import time
 import unicodedata
 from ctypes import wintypes
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from wechatauto.logger import wxlog
 
 PAGE_SZ = 4096
 RESERVE_SZ = 80  # IV(16) + HMAC(64)
-STAMP_VERSION = 3  # v3: stamp 内 mtime 改用 %r 完整精度（%f 只留 6 位小数，与 Windows 7 位小数比较恒不等→每秒重建缓存→磁盘 50MB/s 读+写）
+STAMP_VERSION = 4  # v4: 13 段 stamp（源库/WAL 签名 + 快路径状态 + shm 原始 136B 内容指纹）；v3 及更旧自动全量重建一次
 CONFIG_CIPHER_NAME = b"com.Tencent.WCDB.Config.Cipher"
 CONFIG_XOR_MASK = bytes.fromhex(
     "d2c7442458020000004889442450488b"
@@ -50,7 +52,7 @@ CONFIG_XOR_MASK = bytes.fromhex(
 )
 HEX_LITERAL_RE = re.compile(rb"[xX]'([0-9a-fA-F]{64,192})'")
 
-# 主密钥 cfg 提取(ReadWeixinKey-rev 同源, 每版本需重采锚点):
+# 主密钥 cfg 提取(同源算法, 每版本需重采锚点):
 #   weixin.dll 特征码(sub_1803308D0 机器码前缀, 其后 4×movabs 立即数 = XOR 材料)
 MASTER_DLL_PATTERN = bytes.fromhex(
     "83ec404889d64889cb0f57c00f1142100f11024c8bb1c8020000"
@@ -59,12 +61,19 @@ MASTER_DLL_PATTERN = bytes.fromhex(
     "000f10030f110648b8"
 )
 MASTER_DLL_VERIFY = (b"488944242048b8", b"488944242848b8", b"488944243048b8")
+# 4.1.13+ 解密函数内的 XOR 核心循环特征（用于确认 movabs 簇属于 dbKey 解密）
+MASTER_XOR_CORE = bytes.fromhex("0fb64c0c2030")
 CFG_LANDMARK = b"global_config"   # cfg 对象地标字符串(SSO 内联)
-CFG_PTR_BACK = 0x138              # 地标前指针链回退偏移(版本敏感: 4.1.10.31=0x130)
+CFG_PTR_BACKS = (0x130, 0x138)    # 地标前指针链回退偏移候选(4.1.10.31=0x130, 4.1.7+/4.2.0.13=0x138)
+MODULE_READ_CHUNK = 8 * 1024 * 1024  # 大模块分块读取，避免单次 RPM 失败
+MGR_SINGLETON_RVA = 0xBB6B788      # 4.2.0.53: 管理器单例槽 RVA（版本敏感，静态重采）
 CFG_OFFSET = 0x68                 # v18 → cfg 指针偏移(版本敏感)
 CFG_DWORD_OFF = 0x40              # cfgDword(图片密钥派生源)
 CFG_WXID_OFF = 0x48               # wxId std::string
 CFG_CIPHER_OFF = 0x2B8            # dbKey 密文 std::string
+# 4.2.1.11: cfg 对象改由全局单例直取（global_config 地标链已失效）
+CFG_SINGLETON_RVA = 0xbcfbce8      # 4.2.1.11: 全局单例槽 RVA（版本敏感，静态重采）
+CFG_SING_OFF = 0x068              # 4.2.1.11: cfg 对象在单例内的偏移
 
 MSG_TYPE_NAMES = {
     1: "文本",
@@ -132,6 +141,18 @@ def _is_malformed(exc) -> bool:
     return isinstance(exc, sqlite3.DatabaseError) and "malformed" in str(exc).lower()
 
 
+def _row_get(r, key, default=None):
+    """从 sqlite3.Row 或 dict 取一列，缺列时给默认值。
+
+    ``shard`` 是新加的列，老库/桩数据（自制 (conn, table) 列表）没有它，
+    直接 ``r[key]`` 会抛 IndexError/KeyError 把整次读取打死。
+    """
+    try:
+        return r[key]
+    except (KeyError, IndexError):
+        return default
+
+
 def _pbkdf2(passwd: bytes, salt: bytes, iters: int) -> bytes:
     return hashlib.pbkdf2_hmac("sha512", passwd, salt, iters, dklen=32)
 
@@ -174,6 +195,41 @@ def _verify_enc_key(enc_key: bytes, page1: bytes, salt: Optional[bytes] = None) 
     return hm.digest() == stored_hmac
 
 
+# ---------------------------------------------------------------------------
+# 密钥缓存加密（DPAPI）
+# ---------------------------------------------------------------------------
+# keys.json 曾明文落盘两处（TEMP 工作目录 + 用户目录稳定副本），谁的 SQLCipher
+# 密钥谁能解库 —— 值得按当前 Windows 用户加密。无前缀 = 旧明文缓存，读取时
+# 原样解析（兼容），下一次保存自然升级为密文；没有 pywin32 的环境保存时退回
+# 明文（与旧版行为一致，不新增失败模式）。
+
+_KEY_CACHE_PREFIX = b"dpapi1:"
+
+
+def _protect_key_cache(payload: bytes) -> bytes:
+    try:
+        import win32crypt
+        blob = win32crypt.CryptProtectData(
+            payload, "wechatauto-keys", None, None, None, 0)
+        return _KEY_CACHE_PREFIX + base64.b64encode(blob)
+    except Exception:
+        return payload
+
+
+def _unprotect_key_cache(raw: bytes) -> bytes:
+    if not raw.startswith(_KEY_CACHE_PREFIX):
+        return raw  # 旧明文缓存
+    try:
+        import win32crypt
+        blob = base64.b64decode(raw[len(_KEY_CACHE_PREFIX):])
+        _desc, payload = win32crypt.CryptUnprotectData(blob, None, None, None, 0)
+        return payload
+    except Exception:
+        # 前缀在但解不开（换用户/被拷走/损坏）：按空缓存处理，
+        # 绝不伪装成明文继续解析
+        return b""
+
+
 def _sqlite_text_factory(data: bytes):
     """sqlite TEXT 列解码：合法 UTF-8 返回 str，否则原样返回 bytes（图片等二进制内容）"""
     try:
@@ -183,7 +239,7 @@ def _sqlite_text_factory(data: bytes):
 
 
 # ---------------------------------------------------------------------------
-# 主密钥 cfg 提取(ReadWeixinKey-rev 同源; 锚点每版本重采)
+# 主密钥 cfg 提取(同源算法; 锚点每版本重采)
 # ---------------------------------------------------------------------------
 def _find_weixin_module(pid: int) -> Optional[Tuple[int, int, str]]:
     """返回 (模块基址, 模块大小, 路径); weixin.dll 为微信 4.x 主模块"""
@@ -210,17 +266,8 @@ def _find_weixin_module(pid: int) -> Optional[Tuple[int, int, str]]:
     return None
 
 
-def _extract_movabs_xor_key(dll_path: str) -> Optional[bytes]:
-    """从 weixin.dll 特征码后提取 4×movabs 立即数拼接成 32 字节 XOR 材料。
-
-    特征码(sub_1803308D0 前缀)后紧跟 4 个 '48 b8 <imm64>' movabs 指令,
-    立即数即主密钥的 XOR 材料。小版本通常不改此代码段, 大版本需重采。
-    """
-    try:
-        with open(dll_path, "rb") as f:
-            data = f.read()
-    except OSError:
-        return None
+def _extract_movabs_xor_key_from_data(data: bytes) -> Optional[bytes]:
+    """从 weixin.dll 映像字节提取老链 4×movabs 立即数（32 字节 XOR 材料）。"""
     hit = data.find(MASTER_DLL_PATTERN)
     if hit < 0:
         return None
@@ -240,6 +287,92 @@ def _extract_movabs_xor_key(dll_path: str) -> Optional[bytes]:
         return bytes.fromhex(key)
     except ValueError:
         return None
+
+
+def _extract_movabs_xor_key(dll_path: str) -> Optional[bytes]:
+    """从 weixin.dll 特征码后提取 4×movabs 立即数拼接成 32 字节 XOR 材料。
+
+    特征码(sub_1803308D0 前缀)后紧跟 4 个 '48 b8 <imm64>' movabs 指令,
+    立即数即主密钥的 XOR 材料。小版本通常不改此代码段, 大版本需重采。
+    """
+    try:
+        with open(dll_path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    return _extract_movabs_xor_key_from_data(data)
+
+
+def _extract_modern_cfg_candidates_from_data(data: bytes) -> List[Tuple[bytes, int]]:
+    """从 weixin.dll 映像提取 4.1.13+ 的 (XOR 材料, 密文槽偏移) 候选。
+
+    现代解密函数含多个 movabs 簇，dbKey 密文槽也会随版本漂移
+    （4.2.0.13 实测 0x2B8→0x2F8）。这里按现代多 movabs 簇候选算法还原每个簇：
+
+    1. 在 87 字节特征码后 0x800 内找 4 连
+       ``48 b8 <imm64> / 48 89 44 24 <20|28|30|38>``，拼接 32 字节材料；
+    2. 在簇前 0x300 内找 ``4C 8B B1 <szOff>`` + ``48 83 B9 <capOff>``
+       且 ``capOff == szOff + 8``，反推密文槽 ``szOff - 0x10``；
+    3. 簇后 0x500 内必须出现 XOR 核心循环 ``0f b6 4c 0c 20 30``。
+
+    返回去重后的候选，供调用方用数据库页 1 HMAC 逐个校验。
+    """
+    hit = data.find(MASTER_DLL_PATTERN)
+    if hit < 0:
+        return []
+    out: List[Tuple[bytes, int]] = []
+    seen = set()
+    i = hit
+    end = min(len(data), hit + 0x800)
+    while i + 60 <= end:
+        if data[i:i + 2] != b"\x48\xb8":
+            i += 1
+            continue
+        cursor = i
+        key = bytearray()
+        valid = True
+        for slot in (0x20, 0x28, 0x30, 0x38):
+            tail = bytes((0x48, 0x89, 0x44, 0x24, slot))
+            if (cursor + 15 > len(data)
+                    or data[cursor:cursor + 2] != b"\x48\xb8"
+                    or data[cursor + 10:cursor + 15] != tail):
+                valid = False
+                break
+            key += data[cursor + 2:cursor + 10]
+            cursor += 15
+        if not valid or len(key) != 32:
+            i += 1
+            continue
+        cipher_off = -1
+        begin = max(0, i - 0x300)
+        for j in range(begin, i - 11):
+            if data[j:j + 3] != b"\x4c\x8b\xb1":
+                continue
+            sz_off = struct.unpack_from("<I", data, j + 3)[0]
+            for k in range(j + 7, min(i - 6, j + 21)):
+                if data[k:k + 3] != b"\x48\x83\xb9":
+                    continue
+                cap_off = struct.unpack_from("<I", data, k + 3)[0]
+                if cap_off == sz_off + 8:
+                    cipher_off = sz_off - 0x10
+            if cipher_off >= 0:
+                break
+        if cipher_off >= 0:
+            core_hit = data.find(MASTER_XOR_CORE, cursor)
+            if core_hit >= 0 and core_hit - cursor <= 0x500:
+                item = (bytes(key), cipher_off)
+                if item not in seen:
+                    seen.add(item)
+                    out.append(item)
+        i = cursor
+    return out
+
+
+def _looks_like_hex_text(blob: bytes) -> bool:
+    """32 字节且全部为 ASCII hex 字符 → 该槽存的是图片摘要等文本派生值。"""
+    if len(blob) != 32:
+        return False
+    return all(v in b"0123456789abcdefABCDEF" for v in blob)
 
 
 def _read_remote_string(h, read, addr: int) -> str:
@@ -284,13 +417,25 @@ def _read_remote_bytes(h, read, addr: int) -> Optional[bytes]:
     return data[:size]
 
 
-def extract_master_key_from_cfg(pid: int) -> Optional[Tuple[str, int, str]]:
+def extract_master_key_from_cfg(
+    pid: int,
+    validate: Optional[Callable[[str], bool]] = None,
+) -> Optional[Tuple[str, int, str]]:
     """从 Weixin.exe 进程提取 (主密钥hex, cfgDword, wxId)。
 
-    流程(ReadWeixinKey-rev 同源): 整块读 weixin.dll 映像 → 扫 global_config
-    SSO 地标 → 指针链 cfg → 读 cfg+0x2B8 密文与 cfg+0x40 cfgDword →
-    密文 XOR DLL movabs 材料得主密钥。锚点(CFG_PTR_BACK/CFG_OFFSET/特征码)
-    每版本重采; 提取失败返回 None。
+    流程(同源算法): 整块读 weixin.dll 映像 → 扫 global_config
+    SSO 地标 → 指针链 cfg → 读 cfg+0x40 cfgDword、cfg+0x48 wxId，再逐个
+    尝试候选密文槽 → XOR DLL movabs 材料得主密钥。
+
+    密文槽候选：
+    * 老链：cfg+0x2B8 + 特征码后的 4×movabs 材料（4.1.x / 4.2.0.53 仍有效）；
+    * 现代链：从 DLL 多 movabs 簇反推的 (材料, 槽偏移)，覆盖 0x2B8→0x2F8
+      漂移（4.2.0.13）。XOR 后若为 32 位 ASCII hex 文本，说明该槽已改存
+      图片摘要（imageAesKey 文本），跳过。
+
+    ``validate`` 可选：对候选主密钥做真实校验（如页 1 HMAC 派生），
+    通过的候选优先返回；全部未通过时仍返回首个非文本候选，保持老版本
+    以及「主密钥属于其它账号」场景下的旧行为。提取失败返回 None。
     """
     base, mod_size, dll_path = _find_weixin_module(pid) or (0, 0, "")
     if not base or not dll_path or mod_size <= 0 or mod_size >= 0x40000000:
@@ -302,51 +447,376 @@ def extract_master_key_from_cfg(pid: int) -> Optional[Tuple[str, int, str]]:
         def read(addr: int, n: int):
             buf = ctypes.create_string_buffer(n)
             br = ctypes.c_size_t(0)
-            if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n, ctypes.byref(br)) and br.value:
-                return buf.raw[: br.value]
+            if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n, ctypes.byref(br)) and br.value == n:
+                return buf.raw[:n]
             return None
 
-        image = read(base, mod_size)
-        if not image or len(image) != mod_size:
+        # 整块读 weixin.dll 映像（大模块分块，避免单次 RPM 失败）。任一分块
+        # 读取失败则保留已读前缀继续扫描，与既有实现行为一致。
+        chunks: List[bytes] = []
+        for off in range(0, mod_size, MODULE_READ_CHUNK):
+            want = min(MODULE_READ_CHUNK, mod_size - off)
+            part = read(base + off, want)
+            if not part:
+                break
+            chunks.append(part)
+        image = b"".join(chunks)
+        if not image:
             return None
-        # 扫 global_config SSO 地标(size==13@+16, cap==15@+24, 内容内联@+0)
-        pos = -1
-        for i in range(len(image) - 8, 0, -8):
-            if struct.unpack_from("<I", image, i)[0] == len(CFG_LANDMARK):
-                cap = struct.unpack_from("<I", image, i + 8)[0]
-                if cap and (cap | 0xF) == 0xF and i - 16 >= 0:
-                    if image[i - 16:i - 16 + len(CFG_LANDMARK)] == CFG_LANDMARK:
-                        pos = i
+        # 4.2.1.11 单例链：全局单例槽 → [singleton+0x068] → cfg（地标链已失效）
+        cfg = 0
+        sg_buf = read(base + CFG_SINGLETON_RVA, 8)
+        if sg_buf:
+            singleton = struct.unpack_from("<Q", sg_buf)[0]
+            if 0x10000 <= singleton < 0x800000000000:
+                cfg_ptr_buf = read(singleton + CFG_SING_OFF, 8)
+                if cfg_ptr_buf:
+                    cand = struct.unpack_from("<Q", cfg_ptr_buf)[0]
+                    if 0x10000 <= cand < 0x800000000000:
+                        cfg = cand
+        # 地标链（4.1.x / 4.2.0.x）：单例链未命中时回退
+        if not cfg:
+            # 扫 global_config SSO 地标(size==13@+16, cap==15@+24, 内容内联@+0)。
+            # bytes.rfind 走 C 层，避免对 200MB 映像做 Python 逐 8 字节循环。
+            pos = -1
+            phase = (len(image) - 8) % 8
+            search_end = len(image)
+            while True:
+                idx = image.rfind(CFG_LANDMARK, 0, search_end)
+                if idx < 0:
+                    break
+                size_off = idx + 16
+                if (size_off % 8 == phase and size_off + 12 <= len(image)
+                        and struct.unpack_from("<I", image, size_off)[0] == len(CFG_LANDMARK)):
+                    cap = struct.unpack_from("<I", image, size_off + 8)[0]
+                    if cap and (cap | 0xF) == 0xF:
+                        pos = size_off
                         break
-        if pos < 0:
-            return None
-        # 指针链: v18 = *(base + pos - CFG_PTR_BACK); cfg = *(v18 + CFG_OFFSET)
-        v18_buf = read(base + pos - CFG_PTR_BACK, 8)
-        if not v18_buf:
-            return None
-        v18 = struct.unpack_from("<Q", v18_buf)[0]
-        cfg_buf = read(v18 + CFG_OFFSET, 8)
-        if not cfg_buf:
-            return None
-        cfg = struct.unpack_from("<Q", cfg_buf)[0]
-        if not (0x10000 <= cfg < 0x800000000000):
+                search_end = idx
+            if pos < 0:
+                return None
+            # 指针链: v18 = *(base + pos - off); cfg = *(v18 + CFG_OFFSET)
+            # 4.1.10.31 用 0x130，4.1.7+/4.2.0.13 用 0x138，按候选自适应。
+            for back in CFG_PTR_BACKS:
+                v18_buf = read(base + pos - back, 8)
+                if not v18_buf:
+                    continue
+                v18 = struct.unpack_from("<Q", v18_buf)[0]
+                if not v18:
+                    continue
+                cfg_buf = read(v18 + CFG_OFFSET, 8)
+                if not cfg_buf:
+                    continue
+                cand = struct.unpack_from("<Q", cfg_buf)[0]
+                if 0x10000 <= cand < 0x800000000000:
+                    cfg = cand
+                    break
+        if not cfg:
             return None
         # cfgDword + wxId
         dw_buf = read(cfg + CFG_DWORD_OFF, 4)
         cfg_dword = struct.unpack_from("<I", dw_buf)[0] if dw_buf else 0
         wxid = _read_remote_string(h, read, cfg + CFG_WXID_OFF)
-        # dbKey 密文
-        cipher = _read_remote_bytes(h, read, cfg + CFG_CIPHER_OFF)
-        if not cipher:
-            return None
-        material = _extract_movabs_xor_key(dll_path)
-        if not material or len(material) != len(cipher):
-            return None
-        master = bytes(a ^ b for a, b in zip(cipher, material))
-        return master.hex(), cfg_dword, wxid
+
+        # 候选密文槽：老链优先（保住 4.1.x），再补现代多簇候选。
+        candidates: List[Tuple[bytes, int]] = []
+        seen = set()
+        try:
+            with open(dll_path, "rb") as f:
+                dll_data = f.read()
+        except OSError:
+            dll_data = b""
+        if dll_data:
+            legacy = _extract_movabs_xor_key_from_data(dll_data)
+            if legacy:
+                candidates.append((legacy, CFG_CIPHER_OFF))
+                seen.add((legacy, CFG_CIPHER_OFF))
+            for material, off in _extract_modern_cfg_candidates_from_data(dll_data):
+                if (material, off) not in seen:
+                    seen.add((material, off))
+                    candidates.append((material, off))
+        else:
+            legacy = _extract_movabs_xor_key(dll_path)
+            if legacy:
+                candidates.append((legacy, CFG_CIPHER_OFF))
+
+        fallback: Optional[str] = None
+        for material, off in candidates:
+            cipher = _read_remote_bytes(h, read, cfg + off)
+            if not cipher or len(cipher) != 32 or len(material) != 32:
+                continue
+            master = bytes(a ^ b for a, b in zip(cipher, material))
+            if _looks_like_hex_text(master):
+                # 图片摘要文本（如 969fc33d...），不是 dbKey 密文
+                continue
+            hex_key = master.hex()
+            if validate is not None:
+                try:
+                    if validate(hex_key):
+                        return hex_key, cfg_dword, wxid
+                except Exception:
+                    pass
+            if fallback is None:
+                fallback = hex_key
+        if fallback is not None:
+            return fallback, cfg_dword, wxid
+        return None
     finally:
         _k32.CloseHandle(h)
 
+
+
+
+def scan_cfg_dword_by_wxid(pid: int, wxid: str,
+                           validate: Optional[Callable[[int], bool]] = None,
+                           deadline: Optional[float] = None
+                           ) -> Optional[int]:
+    """扫描内存中用 wxid 结构定位 cfgDword（4.2.1.52 单例链失效时的回退）。
+
+    cfg 对象布局：``+0x40`` 是 cfgDword(uint32)，``+0x48`` 是 wxId
+    ``std::string``（8 字节数据指针）。因此对每 8 字节对齐位置检查
+    「uint32 像 cfgDword 且紧随其后的指针指向 wxid 字符串」即可把候选从
+    上千万个 uint32 收缩到数百个，再用 ``validate``（派生 key 试解图片密文）
+    唯一确认。全程 ReadProcessMemory 只读；无注入、无写、无调试器。
+    """
+    if not wxid:
+        return None
+    import time as _time
+    if deadline is not None and _time.monotonic() >= deadline:
+        return None
+    h = _k32.OpenProcess(0x0010 | 0x0400, False, pid)
+    if not h:
+        return None
+    try:
+        wbytes = wxid.encode("ascii", "replace")
+        wlen = len(wbytes)
+
+        def _expired() -> bool:
+            return deadline is not None and _time.monotonic() >= deadline
+
+        def _read(addr: int, n: int) -> Optional[bytes]:
+            buf = ctypes.create_string_buffer(n)
+            br = ctypes.c_size_t(0)
+            if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n,
+                                      ctypes.byref(br)) and br.value == n:
+                return buf.raw[:n]
+            return None
+
+        cands = set()
+        addr = 0
+        while True:
+            if _expired():
+                return None
+            mbi = _MBI()
+            if not _k32.VirtualQueryEx(h, ctypes.c_void_p(addr),
+                                      ctypes.byref(mbi), ctypes.sizeof(mbi)):
+                break
+            if (mbi.State == 0x1000 and (mbi.Protect & 0xFF) & 0xE6
+                    and not (mbi.Protect & 0x100)
+                    and 0 < mbi.RegionSize < 0x2000000):
+                buf = _read(mbi.BaseAddress or 0, mbi.RegionSize)
+                if buf:
+                    for off in range(0, len(buf) - 16, 8):
+                        if (off & 0xFFFF) == 0 and _expired():
+                            return None
+                        d = struct.unpack_from("<I", buf, off)[0]
+                        if not (100_000_000 <= d < 0x100000000):
+                            continue
+                        ptr = struct.unpack_from("<Q", buf, off + 8)[0]
+                        if not (0x10000 <= ptr < 0x800000000000):
+                            continue
+                        if _read(ptr, wlen) == wbytes:
+                            cands.add(d)
+            addr = (mbi.BaseAddress or 0) + mbi.RegionSize
+        if not cands:
+            return None
+        if validate is None:
+            return None
+        for d in cands:
+            if _expired():
+                return None
+            try:
+                if validate(d):
+                    return d
+            except Exception:
+                continue
+        return None
+    finally:
+        _k32.CloseHandle(h)
+
+
+def scan_cfg_dword_by_xor(pid: int, xor_key: int,
+                          validate: Callable[[int], bool],
+                          deadline: Optional[float] = None) -> Optional[int]:
+    """全内存 uint32 兜底：cfgDword & 0xFF == 缩略图 XOR 密钥时派生验证。
+
+    不依赖 cfg 对象布局（比 wxid 结构扫描更鲁棒）。xor_key 来自缩略图末尾
+    FF D9 统计，能把候选缩到百万级，再用 ``validate``（派生 key 试解图片密文）
+    唯一确认。只读；无注入、无写、无调试器。
+    """
+    if not (0 <= xor_key <= 0xFF):
+        return None
+    import time as _time
+    if deadline is not None and _time.monotonic() >= deadline:
+        return None
+    h = _k32.OpenProcess(0x0010 | 0x0400, False, pid)
+    if not h:
+        return None
+    try:
+
+        def _expired() -> bool:
+            return deadline is not None and _time.monotonic() >= deadline
+
+        def _read(addr: int, n: int) -> Optional[bytes]:
+            buf = ctypes.create_string_buffer(n)
+            br = ctypes.c_size_t(0)
+            if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n,
+                                      ctypes.byref(br)) and br.value == n:
+                return buf.raw[:n]
+            return None
+
+        cands = set()
+        addr = 0
+        while True:
+            if _expired():
+                return None
+            mbi = _MBI()
+            if not _k32.VirtualQueryEx(h, ctypes.c_void_p(addr),
+                                       ctypes.byref(mbi), ctypes.sizeof(mbi)):
+                break
+            if (mbi.State == 0x1000 and (mbi.Protect & 0xFF) & 0xE6
+                    and not (mbi.Protect & 0x100)
+                    and 0 < mbi.RegionSize < 0x2000000):
+                buf = _read(mbi.BaseAddress or 0, mbi.RegionSize)
+                if buf:
+                    n = len(buf) // 4
+                    arr = array.array("I")
+                    arr.frombytes(buf[:n * 4])
+                    for i, v in enumerate(arr):
+                        if (i & 0xFFFF) == 0 and _expired():
+                            return None
+                        if v >= 1_000_000 and (v & 0xFF) == xor_key:
+                            cands.add(v)
+            addr = (mbi.BaseAddress or 0) + mbi.RegionSize
+        for d in cands:
+            if _expired():
+                return None
+            try:
+                if validate(d):
+                    return d
+            except Exception:
+                continue
+        return None
+    finally:
+        _k32.CloseHandle(h)
+
+
+def extract_image_key_seed(pid: int, wxid: Optional[str] = None,
+                           validate: Optional[Callable[[int], bool]] = None
+                           ) -> Optional[Tuple[int, Optional[str]]]:
+    """被动只读提取图片密钥派生种子 (cfgDword, imageDigestHex32|None)。
+
+        mgr      = *(weixin.dll + MGR_SINGLETON_RVA)
+        account  = *(mgr + 0x68)
+        cfgDword = *(account + 0x40)
+        digest   = XOR(*(account+0x2B8 掩码串), movabs 材料)   # MD5hex32
+
+    全程 ReadProcessMemory 只读；无注入、无写、无调试器。
+    老版本（4.1.x / 4.2.0.11）MGR 单例槽无效时回退旧 cfg 链
+    （extract_master_key_from_cfg）。
+    """
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    h = k32.OpenProcess(0x0010 | 0x0400, False, pid)
+    if not h:
+        return None
+    try:
+        mod = _find_weixin_module(pid)
+        if not mod:
+            return None
+        dll_base, dll_size, dll_path = mod
+
+        def _read(addr: int, n: int) -> Optional[bytes]:
+            buf = ctypes.create_string_buffer(n)
+            br = ctypes.c_size_t(0)
+            ok = k32.ReadProcessMemory(h, ctypes.c_void_p(addr),
+                                       buf, n, ctypes.byref(br))
+            if ok and br.value == n:
+                return buf.raw[:n]
+            return None
+
+        def _read_q(addr: int) -> Optional[int]:
+            raw = _read(addr, 8)
+            return struct.unpack("<Q", raw)[0] if raw else None
+
+        cfg_dword = None
+        digest_hex = None
+
+        # ── 新链（4.2.0.53）：mgr 单例 → account → seed ──
+        mgr = _read_q(dll_base + MGR_SINGLETON_RVA)
+        if mgr and 0x10000 < mgr < 0x7FFFFFFFFFFF:
+            account = _read_q(mgr + 0x68)
+            if account and 0x10000 < account < 0x7FFFFFFFFFFF:
+                n_val = _read_q(account + 0x40)
+                if n_val is not None and 0 < n_val < 0xFFFFFFFF:
+                    cfg_dword = n_val
+                sb = _read(account + 0x2B8, 48)
+                if sb:
+                    sptr = struct.unpack_from("<Q", sb, 0)[0]
+                    slen = struct.unpack_from("<Q", sb, 16)[0]  # 4.2.0.53: string 字段 16B 对齐（ptr/len/cap 间有填充）
+                    if sptr and 0 < slen <= 256:
+                        masked = _read(sptr, min(slen, 64))
+                        xor_mat = _extract_movabs_xor_key(dll_path)
+                        if masked and xor_mat:
+                            digest_hex = bytes(
+                                b ^ xor_mat[i % 32]
+                                for i, b in enumerate(masked)
+                            ).decode("ascii", errors="replace")
+                            if not re.fullmatch(r"[0-9a-f]{32}", digest_hex):
+                                digest_hex = None
+
+        # ── 4.2.1.11 单例链：全局单例 → [singleton+0x068] → cfg → 摘要 ──
+        if cfg_dword is None:
+            sg_buf = _read(dll_base + CFG_SINGLETON_RVA, 8)
+            if sg_buf:
+                singleton = struct.unpack_from("<Q", sg_buf)[0]
+                if 0x10000 < singleton < 0x7FFFFFFFFFFF:
+                    cfg_ptr_buf = _read(singleton + CFG_SING_OFF, 8)
+                    if cfg_ptr_buf:
+                        cfg = struct.unpack_from("<Q", cfg_ptr_buf)[0]
+                        if 0x10000 < cfg < 0x7FFFFFFFFFFF:
+                            n_val = _read_q(cfg + 0x40)
+                            if n_val is not None and 0 < n_val < 0xFFFFFFFF:
+                                cfg_dword = n_val
+                            sb = _read(cfg + 0x2B8, 48)
+                            if sb:
+                                sptr = struct.unpack_from("<Q", sb, 0)[0]
+                                slen = struct.unpack_from("<Q", sb, 16)[0]
+                                if sptr and 0 < slen <= 256:
+                                    masked = _read(sptr, min(slen, 64))
+                                    xor_mat = _extract_movabs_xor_key(dll_path)
+                                    if masked and xor_mat:
+                                        digest_hex = bytes(
+                                            b ^ xor_mat[i % 32]
+                                            for i, b in enumerate(masked)
+                                        ).decode("ascii", errors="replace")
+                                        if not re.fullmatch(r"[0-9a-f]{32}", digest_hex):
+                                            digest_hex = None
+
+        # ── 旧链回退（4.1.x / 4.2.0.11）：global_config 地标 + 自适应 CFG_PTR_BACKS ──
+        if cfg_dword is None:
+            auto = extract_master_key_from_cfg(pid)
+            if auto:
+                cfg_dword = auto[1]
+
+        # ── 4.2.1.52 回退：wxid 结构定位 cfgDword（单例/地标链全部失效时）──
+        if cfg_dword is None and wxid and validate is not None:
+            cfg_dword = scan_cfg_dword_by_wxid(pid, wxid, validate)
+
+        if cfg_dword is None:
+            return None
+        return cfg_dword, (digest_hex or None)
+    finally:
+        k32.CloseHandle(h)
 
 def _decrypt_page(enc_key: bytes, page: bytes, pgno: int) -> bytes:
     iv = page[PAGE_SZ - RESERVE_SZ: PAGE_SZ - RESERVE_SZ + 16]
@@ -437,7 +907,7 @@ def _get_zstd_module():
     """
     global _ZSTD_MODULE
     if _ZSTD_MODULE is not None:
-        return _ZSTD_MODULE
+        return None if _ZSTD_MODULE is False else _ZSTD_MODULE
     for mod_name in ("zstandard", "zstd"):
         try:
             _ZSTD_MODULE = __import__(mod_name)
@@ -555,10 +1025,13 @@ class WeChatDB:
             if os.path.basename(path) != "contact.db":
                 continue
             conn = self._open(rel)
-            row = conn.execute(
-                "SELECT username, nick_name, remark FROM contact WHERE username=? LIMIT 1",
-                (self.wxid,),
-            ).fetchone()
+            try:
+                row = conn.execute(
+                    "SELECT username, nick_name, remark FROM contact WHERE username=? LIMIT 1",
+                    (self.wxid,),
+                ).fetchone()
+            finally:
+                conn.close()
             if row:
                 return {"username": row[0], "nick_name": row[1], "remark": row[2]}
         return {"username": self.wxid, "nick_name": "", "remark": ""}
@@ -610,15 +1083,8 @@ class WeChatDB:
                 self.workdir, self.keys_file = workdir, keys_file
                 self._keys = {}
                 if os.path.exists(keys_file):     # 先用该账号已有缓存
-                    try:
-                        with open(keys_file, encoding="utf-8") as f:
-                            for rel, hexkey in json.load(f).items():
-                                try:
-                                    self._keys[rel] = bytes.fromhex(hexkey)
-                                except ValueError:
-                                    pass
-                    except Exception:
-                        pass
+                    # 走 _load_key_cache：兼容 DPAPI 密文与明文旧缓存
+                    self._keys.update(self._load_key_cache(keys_file))
                 if not any(self._key_works(rel) for rel, _, _ in self._db_files):
                     self._keys.update(self.derive_keys_from_master(master))
                 ok = sum(1 for rel, _, _ in self._db_files if self._key_works(rel))
@@ -667,10 +1133,12 @@ class WeChatDB:
             self._keys.update(self.derive_keys_from_master(master_key))
             self.master_key = master_key
             self.cfg_dword = None
+            self.image_digest = None
             self._save_keys()
         else:
             self.master_key = None
             self.cfg_dword = None
+            self.image_digest = None
             
             # 优先级1: 尝试已保存的密钥——多位置合并（稳定副本 > 工作缓存 > .bak >
             # 其它账号缓存），全部经页1 HMAC 校验，只保留真能用的
@@ -730,6 +1198,12 @@ class WeChatDB:
                 self._save_keys()
             
             # 尝试提取cfg_dword用于图片密钥派生
+            if self.cfg_dword is None:
+                wx_pids = self._find_weixin_pids()
+                if wx_pids:
+                    seed = extract_image_key_seed(wx_pids[0])
+                    if seed:
+                        self.cfg_dword, self.image_digest = seed
             if self.cfg_dword is None:
                 auto = self.extract_master_key()
                 if auto:
@@ -835,15 +1309,38 @@ class WeChatDB:
                 keys[rel] = derived
         return keys
 
+    def _master_key_works(self, master_hex: str) -> bool:
+        """候选主密钥校验：任一库页 1 HMAC 通过即属于当前登录账号。"""
+        try:
+            master = bytes.fromhex(master_hex)
+        except (TypeError, ValueError):
+            return False
+        if len(master) != 32:
+            return False
+        for _rel, path, _ in self._db_files:
+            try:
+                with open(path, "rb") as f:
+                    page1 = f.read(PAGE_SZ)
+            except OSError:
+                continue
+            if len(page1) < PAGE_SZ:
+                continue
+            derived = _pbkdf2(master, page1[:16], self.KDF_ITER)
+            if _verify_enc_key(derived, page1):
+                return True
+        return False
+
     def extract_master_key(self) -> Optional[Tuple[str, int, str]]:
         """从 Weixin.exe 进程 cfg 自动提取 (主密钥hex, cfgDword, wxId)。
 
-        遍历微信进程调 extract_master_key_from_cfg; 主密钥可离线派生全部库。
+        遍历微信进程调 extract_master_key_from_cfg，并用当前账号的库页 1
+        校验候选密文槽（4.2.0.13 起 +0x2B8 改存图片摘要，真正密文槽
+        漂移到 +0x2F8，多候选必须靠密码学校验区分）。
         微信未运行或锚点漂移(版本变更)时返回 None, 由调用方回退。
         """
         pids = self._find_weixin_pids()
         for pid in pids:
-            got = extract_master_key_from_cfg(pid)
+            got = extract_master_key_from_cfg(pid, validate=self._master_key_works)
             if got:
                 return got
         return None
@@ -1141,8 +1638,12 @@ class WeChatDB:
                                 for rel, path, _ in self._db_files:
                                     if rel in keys:
                                         continue
-                                    with open(path, "rb") as f:
-                                        page1 = f.read(PAGE_SZ)
+                                    try:
+                                        with open(path, "rb") as f:
+                                            page1 = f.read(PAGE_SZ)
+                                    except OSError:
+                                        # 微信 checkpoint 期间文件可能被短暂替换/锁定，跳过该文件
+                                        continue
                                     if _verify_enc_key(cand, page1, salt=salt_opt):
                                         # 显式 salt 通过 → 存 key+salt（明文头模式）；
                                         # 文件头 salt 通过 → 存裸 key
@@ -1211,16 +1712,17 @@ class WeChatDB:
         return os.path.join(dirs[0], (account or self.account) + ".json")
 
     def _load_key_cache(self, path: str) -> Dict[str, bytes]:
-        """读一个 keys.json（只返回格式合法的条目）。"""
+        """读一个 keys.json（只返回格式合法的条目；兼容明文旧缓存）。"""
         out: Dict[str, bytes] = {}
         try:
-            with open(path, encoding="utf-8") as f:
-                for rel, hexkey in json.load(f).items():
-                    try:
-                        out[rel] = bytes.fromhex(hexkey)
-                    except (ValueError, TypeError):
-                        pass
-        except (OSError, json.JSONDecodeError):
+            with open(path, "rb") as f:
+                raw = _unprotect_key_cache(f.read())
+            for rel, hexkey in json.loads(raw.decode("utf-8")).items():
+                try:
+                    out[rel] = bytes.fromhex(hexkey)
+                except (ValueError, TypeError):
+                    pass
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             pass
         return out
 
@@ -1235,11 +1737,12 @@ class WeChatDB:
         if not self._keys:
             return
         data = {k: v.hex() for k, v in self._keys.items()}
+        blob = _protect_key_cache(json.dumps(data, indent=2).encode("utf-8"))
         try:
             os.makedirs(os.path.dirname(self.keys_file), exist_ok=True)
             tmp = self.keys_file + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
+            with open(tmp, "wb") as f:
+                f.write(blob)
             if os.path.exists(self.keys_file):
                 try:
                     with open(self.keys_file, "rb") as src, \
@@ -1255,8 +1758,8 @@ class WeChatDB:
         if sf:
             try:
                 os.makedirs(os.path.dirname(sf), exist_ok=True)
-                with open(sf, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2)
+                with open(sf, "wb") as f:
+                    f.write(blob)
             except OSError:
                 pass
 
@@ -1340,12 +1843,270 @@ class WeChatDB:
         with self._build_lock_for(rel):
             return self._open_unlocked(rel)
 
+    @staticmethod
+    def _read_stamp(stamp: str) -> Optional[dict]:
+        """读缓存 stamp；版本不符/损坏按无缓存处理（触发一次全量重建）。"""
+        if not os.path.exists(stamp):
+            return None
+        try:
+            with open(stamp, "r") as f:
+                parts = f.read().split(",")
+            old = {
+                "ver": int(parts[0]),
+                "mtime": float(parts[1]),
+                "size": int(parts[2]),
+                "wal_mtime": float(parts[3]),
+                "wal_size": int(parts[4]),
+                "applied": int(parts[5]),
+                "fast": 0,
+                "salt": (0, 0),
+                "max_frame": -1,
+                "backfill": 0,
+                "truncate": 0,
+                "shm_fp": "-",
+            }
+            if len(parts) != 13:
+                return None
+            old.update(
+                fast=int(parts[6]),
+                salt=(int(parts[7]), int(parts[8])),
+                max_frame=int(parts[9]),
+                backfill=int(parts[10]),
+                truncate=int(parts[11]),
+                shm_fp=parts[12] or "-",
+            )
+            if old["ver"] != STAMP_VERSION:
+                return None
+            return old
+        except (ValueError, OSError, IndexError):
+            return None
+
+    @staticmethod
+    def _write_stamp(stamp: str, src_mtime: float, src_size: int,
+                     wal_mtime: float, wal_size: int, applied: int,
+                     fast: int = 0, salt: Tuple[int, int] = (0, 0),
+                     max_frame: int = -1, backfill: int = 0,
+                     truncate: int = 0, shm_fp: str = "-") -> None:
+        """原子写 stamp：源库/WAL 签名 + shm 内容指纹 + 快路径已应用到哪一帧。"""
+        try:
+            os.makedirs(os.path.dirname(stamp), exist_ok=True)
+            tmp = "%s.%d.%x.tmp" % (stamp, os.getpid(), threading.get_ident())
+            with open(tmp, "w") as f:
+                f.write("%d,%r,%d,%r,%d,%d,%d,%d,%d,%d,%d,%d,%s"
+                        % (STAMP_VERSION, src_mtime, src_size,
+                           wal_mtime, wal_size, applied,
+                           int(fast), int(salt[0]), int(salt[1]),
+                           int(max_frame), int(backfill), int(truncate),
+                           shm_fp or "-"))
+            os.replace(tmp, stamp)
+        except OSError as exc:
+            wxlog.debug("写 stamp 失败（%s）：%r", stamp, exc)
+
+    def _fastpath_apply_pages(self, path: str, result, key: bytes) -> None:
+        """把快路径扫描结果 patch 到临时 SQLite 文件（带 truncate 上界保护）。"""
+        from . import wal_fastpath
+        current_pages = (os.path.getsize(path) + PAGE_SZ - 1) // PAGE_SZ
+        ceiling = max(current_pages,
+                      max(result.pages) if result.pages else 0,
+                      int(getattr(result, "page_count", 0) or 0))
+        wal_fastpath.apply_pages_to_file(
+            path, result.pages, result.truncate, PAGE_SZ,
+            plaintext_header=(len(key) == 48), max_pages=ceiling)
+
+    def _try_fastpath_cache_update(
+            self, rel: str, src: str, wal_path: str, dst: str, stamp: str,
+            key: bytes, old: dict, src_mtime: float, src_size: int,
+            wal_mtime: float, wal_size: int) -> bool:
+        """仅 WAL/shm 变化时，在已有解密缓存上增量 patch 已提交帧。
+
+        返回 True 表示缓存/stamp 已处理完（无需全量重建）；False 表示需要
+        走全量重建（shm 缺失、WAL 重置、checkpoint 推进或校验失败）。
+        """
+        from . import wal_fastpath
+        if old.get("fast") != 1 or old.get("max_frame", -1) < 0:
+            return False
+        if not (wal_path and wal_size > self.WAL_HEADER_SZ):
+            return False
+        shm_path = src + "-shm"
+        shm_snap = wal_fastpath.read_shm_snapshot(shm_path)
+        if shm_snap is None:
+            return False
+        shm, shm_fp = shm_snap
+        old_salt = tuple(old.get("salt") or (0, 0))
+        if (shm.salt != old_salt
+                or shm.backfill != old.get("backfill", 0)
+                or shm.max_frame < old.get("max_frame", -1)):
+            return False
+        wal_changed = (old["wal_mtime"] != wal_mtime
+                       or old["wal_size"] != wal_size)
+        if shm.max_frame == old["max_frame"] and not wal_changed:
+            # WAL 没变，只有 shm 元数据刷新：缓存仍是同一提交快照，只刷新
+            # stamp 的 shm 签名避免下轮重复判断。
+            self._write_stamp(stamp, src_mtime, src_size, wal_mtime, wal_size,
+                              old.get("applied", 0), 1, old_salt,
+                              old["max_frame"], old["backfill"],
+                              old.get("truncate", 0), shm_fp)
+            return True
+        # 注意：maxFrame 没变也可能有 WAL 变化（shm 落后于 WAL 提交，或
+        # 未提交尾帧原地变成 commit）→ 必须交给扫描器按 WAL 文件签名重扫。
+        try:
+            result = wal_fastpath.scan_committed_ex(
+                src, wal_path, shm_path, PAGE_SZ, key)
+        except Exception as exc:  # noqa: BLE001
+            wxlog.debug("WAL 快路径扫描异常（%s）：%r", rel, exc)
+            return False
+        if result is None:
+            return False
+        if (result.salt != old_salt
+                or result.backfill != old.get("backfill", 0)
+                or result.max_frame < old["max_frame"]):
+            return False
+        # 扫描期间源库/WAL/shm 若被 checkpoint 或重置，缓存基线与结果可能
+        # 来自不同快照；本轮放弃，下一轮走全量重建。
+        if (os.path.getmtime(src) != src_mtime
+                or os.path.getsize(src) != src_size
+                or os.path.getmtime(wal_path) != wal_mtime
+                or os.path.getsize(wal_path) != wal_size):
+            return False
+        shm_after = wal_fastpath.read_shm_snapshot(shm_path)
+        if (shm_after is None or shm_after[0].salt != result.salt
+                or shm_after[0].backfill != result.backfill
+                or shm_after[0].max_frame != result.max_frame
+                or shm_after[1] != result.shm_fp):
+            return False
+        if not result.pages and result.truncate == 0:
+            # 只有未提交尾部/无已提交页：缓存内容不变；stamp 记录本次扫描
+            # 对应的 shm 快照，下次 WAL 或 shm 变化仍会重新检查。
+            self._write_stamp(stamp, src_mtime, src_size, wal_mtime, wal_size,
+                              old.get("applied", 0), 1, result.salt,
+                              result.max_frame, result.backfill,
+                              old.get("truncate", 0), result.shm_fp)
+            return True
+        patch_tmp = "%s.%d.%x.tmp" % (dst, os.getpid(), threading.get_ident())
+        try:
+            shutil.copyfile(dst, patch_tmp)
+            self._fastpath_apply_pages(patch_tmp, result, key)
+            if not self._check_merged(patch_tmp):
+                wxlog.debug("WAL 快路径增量 patch 校验失败，改用全量重建: %s", rel)
+                return False
+            if (os.path.getmtime(src) != src_mtime
+                    or os.path.getsize(src) != src_size
+                    or os.path.getmtime(wal_path) != wal_mtime
+                    or os.path.getsize(wal_path) != wal_size):
+                return False
+            shm_after2 = wal_fastpath.read_shm_snapshot(shm_path)
+            if (shm_after2 is None or shm_after2[0].salt != result.salt
+                    or shm_after2[0].backfill != result.backfill
+                    or shm_after2[0].max_frame != result.max_frame
+                    or shm_after2[1] != result.shm_fp):
+                return False
+            # 同 workdir 多实例/多进程并发：stamp 已被别人改过则放弃本次替换
+            if self._read_stamp(stamp) != old:
+                return False
+            try:
+                os.replace(patch_tmp, dst)
+            except OSError as exc:
+                wxlog.debug("WAL 快路径增量替换缓存失败（%s）：%r", rel, exc)
+                return False
+            self._write_stamp(stamp, src_mtime, src_size, wal_mtime, wal_size,
+                              len(result.pages), 1, result.salt,
+                              result.max_frame, result.backfill, result.truncate,
+                              result.shm_fp)
+            wxlog.debug("%s WAL 快路径已应用 %d 页（salt=%s maxFrame=%d "
+                        "backfill=%d truncate=%d）",
+                        rel, len(result.pages), result.salt,
+                        result.max_frame, result.backfill, result.truncate)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            wxlog.debug("WAL 快路径增量 patch 异常（%s）：%r", rel, exc)
+            return False
+        finally:
+            try:
+                if os.path.exists(patch_tmp):
+                    os.remove(patch_tmp)
+            except OSError:
+                pass
+
+    def _merge_wal_into_best(self, rel: str, best: str, merged: str,
+                             src: str, wal_path: str, key: bytes):
+        """把 -wal 已提交页合并进 best（优先快路径，失败回退旧 ``_merge_wal``）。
+
+        返回 ``(applied, fast, salt, max_frame, backfill, truncate,
+        shm_fp, ok)``。
+
+        合法 shm 下快路径扫描成功（哪怕结果为空）即视为权威：不再调用旧
+        ``_merge_wal`` 的“找不到 commit 帧时全合并 salt 匹配帧”兼容分支；
+        只有 shm 缺失/损坏/校验失败或快路径合并失败才回退旧路径。
+        """
+        from . import wal_fastpath
+        shm_path = src + "-shm"
+        try:
+            src_sig = (os.path.getmtime(src), os.path.getsize(src),
+                       os.path.getmtime(wal_path), os.path.getsize(wal_path))
+        except OSError:
+            src_sig = None
+        fast_result = None
+        try:
+            fast_result = wal_fastpath.scan_committed_ex(
+                src, wal_path, shm_path, PAGE_SZ, key, use_cache=True)
+        except Exception as exc:  # noqa: BLE001
+            wxlog.debug('WAL 快路径扫描异常：%r', exc)
+        if fast_result is not None:
+            fast_ok = True
+            if fast_result.pages or fast_result.truncate:
+                try:
+                    shutil.copyfile(best, merged)
+                    self._fastpath_apply_pages(merged, fast_result, key)
+                    if not self._check_merged(merged):
+                        raise ValueError("快路径合并结果校验失败")
+                    # 扫描/合并期间源库或 shm 变化则丢弃本次快路径结果
+                    if src_sig is not None and (
+                            os.path.getmtime(src), os.path.getsize(src),
+                            os.path.getmtime(wal_path),
+                            os.path.getsize(wal_path)) != src_sig:
+                        raise ValueError("快路径合并期间源库/WAL 变化")
+                    shm_now = wal_fastpath.read_shm_snapshot(shm_path)
+                    if (shm_now is None or shm_now[0].salt != fast_result.salt
+                            or shm_now[0].backfill != fast_result.backfill
+                            or shm_now[0].max_frame != fast_result.max_frame
+                            or shm_now[1] != fast_result.shm_fp):
+                        raise ValueError("快路径合并期间 shm 变化")
+                    os.replace(merged, best)
+                except Exception as exc:  # noqa: BLE001
+                    fast_ok = False
+                    wxlog.debug('WAL 快路径合并失败（%s），回退旧 _merge_wal: %s',
+                                exc, rel)
+            if fast_ok:
+                return (len(fast_result.pages), 1, fast_result.salt,
+                        fast_result.max_frame, fast_result.backfill,
+                        fast_result.truncate, fast_result.shm_fp, True)
+        # shm 缺失/损坏、帧校验不过或快路径合并失败：回退旧路径兼容。
+        ok_wal = False
+        got = 0
+        for attempt in range(1, 4):
+            try:
+                shutil.copyfile(best, merged)
+                got = self._merge_wal(merged, wal_path, key, 0)
+                if self._check_merged(merged):
+                    os.replace(merged, best)
+                    ok_wal = True
+                    break
+            except Exception as exc:  # noqa: BLE001
+                wxlog.debug('WAL 合并第 %d 次失败：%r' % (attempt, exc))
+            time.sleep(0.3)
+        stamp_shm_fp = wal_fastpath.shm_fingerprint(shm_path)
+        if not ok_wal:
+            wxlog.warning('WAL 合并失败（微信持续写入），改用仅主库快照'
+                          '（可能缺少最近消息）: %s' % rel)
+            return (-1, 0, (0, 0), -1, 0, 0, stamp_shm_fp, False)
+        return (got, 0, (0, 0), -1, 0, 0, stamp_shm_fp, True)
+
     def _open_unlocked(self, rel: str) -> sqlite3.Connection:
         """打开解密(并合并 -wal 增量)后的只读库。
 
         解密结果缓存到 workdir；主库或 WAL 有变化时：
         - 主库被 checkpoint 改写（mtime/size 变化）或 WAL 被重置 → 全量重建；
-        - 仅 WAL 追加了新帧 → 增量合并新帧（秒级）。
+        - 仅 WAL 追加了新帧 → 走 WCDB ``-shm`` 快路径，只 patch 已提交页。
         """
         if rel not in self._keys:
             self._auto_diagnose_key_failure(rel)
@@ -1378,26 +2139,24 @@ class WeChatDB:
         wal_path = self._wal_path(rel)
         wal_mtime = os.path.getmtime(wal_path) if wal_path else 0.0
         wal_size = os.path.getsize(wal_path) if wal_path else 0
+        from . import wal_fastpath
+        shm_path = src + "-shm"
+        shm_fp = wal_fastpath.shm_fingerprint(shm_path)
         stamp = dst + ".stamp"
-        old = None
-        if os.path.exists(stamp):
-            try:
-                with open(stamp, "r") as f:
-                    parts = f.read().split(",")
-                old = {
-                    "ver": int(parts[0]),
-                    "mtime": float(parts[1]),
-                    "size": int(parts[2]),
-                    "wal_mtime": float(parts[3]),
-                    "wal_size": int(parts[4]),
-                    "applied": int(parts[5]),
-                }
-                if old["ver"] != STAMP_VERSION:
-                    old = None
-            except (ValueError, OSError, IndexError):
-                old = None
+        old = self._read_stamp(stamp)
         build = (not old or old["mtime"] != src_mtime or old["size"] != src_size
-                 or old["wal_mtime"] != wal_mtime or old["wal_size"] != wal_size)
+                 or old["wal_mtime"] != wal_mtime or old["wal_size"] != wal_size
+                 or old["shm_fp"] != shm_fp)
+        if (build and old is not None and os.path.exists(dst)
+                and old["mtime"] == src_mtime and old["size"] == src_size):
+            try:
+                if self._try_fastpath_cache_update(
+                        rel, src, wal_path or "", dst, stamp, key, old,
+                        src_mtime, src_size, wal_mtime, wal_size):
+                    build = False
+            except Exception as exc:  # noqa: BLE001 — 增量失败一律回退全量重建
+                wxlog.debug("%s WAL 快路径增量更新异常，改走全量重建: %r",
+                            rel, exc)
         # 构建策略：**先做主库自洽快照当底线，再尝试合并 WAL**。
         # 主库在上次 checkpoint 时是自洽的（SQLite 保证），所以「仅解密主库」
         # 一定可读，代价是可能缺最近少量消息；WAL 合并成功则用更新的那份。
@@ -1408,7 +2167,6 @@ class WeChatDB:
         # 几百个会话同时开库时必现）。唯一命名后异常退出会留下残留文件，故构建前
         # 顺手清掉 10 分钟前的陈旧中间产物。
         tmp = "%s.%d.%x.tmp" % (dst, os.getpid(), threading.get_ident())
-        applied = 0
         if build:
             for stale in glob.glob(dst + ".*.tmp*"):
                 try:
@@ -1418,48 +2176,83 @@ class WeChatDB:
                     pass
             # 微信 checkpoint 会**就地改写主库页**：单次读取可能读到“撕裂”状态
             # （页头与内容来自不同时刻）→ quick_check 会失败。故解密后必须校验，
-            # 失败就重读（每次重读都是一次新的快照）。
-            best = None
-            for attempt in range(1, 5):
-                self._decrypt_file(src, tmp, key)
-                if self._check_merged(tmp):
-                    best = tmp
-                    break
-                wxlog.debug('主库解密快照校验失败（第 %d/4 次）: %s' % (attempt, rel))
-                time.sleep(0.35)
-            if best is None:
+            # 失败就重读（每次重读都是一次新的快照）。此外，主库在解密/合并
+            # 期间若被 checkpoint 改写，旧主库快照会与新 WAL backfill 不匹配
+            # （跳过已 checkpoint 的帧）→ 整轮重试，绝不把混合快照写进缓存。
+            built = False
+            for build_try in range(1, 4):
+                try:
+                    cur_src_mtime = os.path.getmtime(src)
+                    cur_src_size = os.path.getsize(src)
+                    cur_wal_path = self._wal_path(rel)
+                    cur_wal_mtime = (os.path.getmtime(cur_wal_path)
+                                     if cur_wal_path else 0.0)
+                    cur_wal_size = (os.path.getsize(cur_wal_path)
+                                    if cur_wal_path else 0)
+                except OSError:
+                    time.sleep(0.2)
+                    continue
+                cur_shm_fp = wal_fastpath.shm_fingerprint(shm_path)
+                best = None
+                for attempt in range(1, 5):
+                    self._decrypt_file(src, tmp, key)
+                    if self._check_merged(tmp):
+                        best = tmp
+                        break
+                    wxlog.debug('主库解密快照校验失败（第 %d/4 次）: %s' % (attempt, rel))
+                    time.sleep(0.35)
+                if best is None:
+                    if os.path.exists(dst) and self._check_merged(dst):
+                        wxlog.warning('主库持续处于撕裂状态，改用上一份可用副本（可能略旧）: %s'
+                                      % rel)
+                        build = False
+                        break
+                    raise RuntimeError("数据库解密结果校验失败(微信正在 checkpoint): %s" % rel)
+                try:
+                    if ((os.path.getmtime(src), os.path.getsize(src))
+                            != (cur_src_mtime, cur_src_size)):
+                        wxlog.debug('主库快照解密期间被 checkpoint 改写，重试'
+                                    '（第 %d/3 轮）: %s' % (build_try, rel))
+                        time.sleep(0.2)
+                        continue
+                except OSError:
+                    time.sleep(0.2)
+                    continue
+                best_applied = 0
+                fast = 0
+                salt = (0, 0)
+                max_frame = -1
+                backfill = 0
+                truncate = 0
+                stamp_shm_fp = cur_shm_fp
+                if cur_wal_path and cur_wal_size > self.WAL_HEADER_SZ:
+                    merged = tmp + ".wal"
+                    (best_applied, fast, salt, max_frame, backfill, truncate,
+                     stamp_shm_fp, _ok_wal) = self._merge_wal_into_best(
+                        rel, best, merged, src, cur_wal_path, key)
+                try:
+                    if ((os.path.getmtime(src), os.path.getsize(src))
+                            != (cur_src_mtime, cur_src_size)):
+                        wxlog.debug('主库快照合并期间被 checkpoint 改写，重试'
+                                    '（第 %d/3 轮）: %s' % (build_try, rel))
+                        time.sleep(0.2)
+                        continue
+                except OSError:
+                    time.sleep(0.2)
+                    continue
+                os.replace(best, dst)
+                self._write_stamp(stamp, cur_src_mtime, cur_src_size,
+                                  cur_wal_mtime, cur_wal_size, best_applied,
+                                  fast, salt, max_frame, backfill, truncate,
+                                  stamp_shm_fp)
+                built = True
+                break
+            if not built and build:
                 if os.path.exists(dst) and self._check_merged(dst):
-                    wxlog.warning('主库持续处于撕裂状态，改用上一份可用副本（可能略旧）: %s'
+                    wxlog.warning('主库快照持续变化，改用上一份可用副本（可能略旧）: %s'
                                   % rel)
-                    build = False
                 else:
                     raise RuntimeError("数据库解密结果校验失败(微信正在 checkpoint): %s" % rel)
-            if build:
-                best_applied = 0
-                if wal_path and wal_size > self.WAL_HEADER_SZ:
-                    merged = tmp + ".wal"
-                    ok_wal = False
-                    for attempt in (1, 3):
-                        try:
-                            shutil.copyfile(best, merged)
-                            got = self._merge_wal(merged, wal_path, key, 0)
-                            if self._check_merged(merged):
-                                os.replace(merged, best)
-                                best_applied, ok_wal = got, True
-                                break
-                        except Exception as exc:
-                            wxlog.debug('WAL 合并第 %d 次失败：%r' % (attempt, exc))
-                        time.sleep(0.3)
-                    if not ok_wal:
-                        best_applied = -1          # 标记：本轮未合并 WAL
-                        wxlog.warning('WAL 合并失败（微信持续写入），改用仅主库快照'
-                                      '（可能缺少最近消息）: %s' % rel)
-                os.replace(best, dst)
-                applied = best_applied
-                os.makedirs(os.path.dirname(stamp), exist_ok=True)
-                with open(stamp, "w") as f:
-                    f.write("%d,%r,%d,%r,%d,%d"
-                            % (STAMP_VERSION, src_mtime, src_size, wal_mtime, wal_size, applied))
             build = False
         conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
@@ -1474,6 +2267,11 @@ class WeChatDB:
         schema 树可能仍正常，但表数据页已损坏，直到 SELECT 才抛
         "database disk image is malformed"。这里用 PRAGMA quick_check
         全库校验（含数据页与索引页），损坏时返回 False，触发全量重建重试。
+
+        WCDB 环形 WAL 的 commit/truncate 与主库快照不同步时，会在
+        message_*.db 留下“账目空洞”：quick_check 只报 ``Page N: never
+        used``，这些页既不被 b-tree 引用也不在 freelist，库完全可读。
+        只放行**全部都是 never used** 的报告；混入任何其它错误仍拒绝。
         """
         try:
             conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
@@ -1481,7 +2279,20 @@ class WeChatDB:
                 rows = conn.execute("PRAGMA quick_check").fetchall()
             finally:
                 conn.close()
-            return bool(rows) and all(str(r[0]) == "ok" for r in rows)
+            saw_valid = False
+            for row in rows:
+                for line in str(row[0]).splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("*** in database main ***"):
+                        continue
+                    if line == "ok":
+                        saw_valid = True
+                        continue
+                    if re.match(r"^Page \d+(?::| is) never used$", line):
+                        saw_valid = True
+                        continue
+                    return False
+            return saw_valid
         except sqlite3.Error:
             return False
 
@@ -1511,7 +2322,20 @@ class WeChatDB:
                 wal_salt = wal_hdr[16:24]
                 wal_size = os.path.getsize(wal_path)
                 n = (wal_size - self.WAL_HEADER_SZ) // self.WAL_FRAME_SZ
+                # 第一遍只找最后一个「salt 匹配且带提交标记」的帧：帧头 [4:8]
+                # 非 0 表示它结束了一个事务。之后的帧属于未提交事务，合进去会用
+                # 半截页覆盖主库；quick_check 虽能事后发现，但会白白全量重建。
+                # 一个提交帧都找不到时保留旧的「全合并」行为，兼容异常 WAL。
+                last_commit = -1
                 for i in range(from_frame, n):
+                    wal.seek(self.WAL_HEADER_SZ + i * self.WAL_FRAME_SZ)
+                    hdr = wal.read(24)
+                    if len(hdr) < 24:
+                        break
+                    if hdr[8:16] == wal_salt and struct.unpack(">I", hdr[4:8])[0]:
+                        last_commit = i
+                merge_end = last_commit + 1 if last_commit >= 0 else n
+                for i in range(from_frame, merge_end):
                     wal.seek(self.WAL_HEADER_SZ + i * self.WAL_FRAME_SZ)
                     hdr = wal.read(24)
                     page = wal.read(PAGE_SZ)
@@ -1524,9 +2348,11 @@ class WeChatDB:
                     pt = _decrypt_page(key, page, pgno)
                     if pgno == 1:
                         # 明文头模式（48B key）页 1 解密后保留明文头，
-                        # 头部 magic 可能不是标准 SQLite；用版本字节兜底校验。
+                        # 头部 magic 可能不是标准 SQLite；用页大小+版本字节
+                        # 兜底（rollback=\x01\x01，WAL 模式=\x02\x02）。
                         if len(key) == 48:
-                            if len(pt) < PAGE_SZ or pt[16:18] != b"\x01\x01":
+                            if (len(pt) < PAGE_SZ or pt[16:18] != b"\x10\x00"
+                                    or pt[18:20] not in (b"\x01\x01", b"\x02\x02")):
                                 continue
                         elif pt[:16] != b"SQLite format 3\x00":
                             continue
@@ -1613,18 +2439,6 @@ class WeChatDB:
             rel for rel, _, _ in self._db_files if not self._key_works(rel)
         ]
 
-    def _find_msg_table(self, user: str, conns: List[sqlite3.Connection]) -> Optional[Tuple[sqlite3.Connection, str]]:
-        """定位会话消息表（只返回第一个命中分片，兼容旧接口；跨分片请用 _find_msg_tables）"""
-        target = "Msg_" + _md5_hex(user.encode())
-        for conn in conns:
-            row = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-                (target,),
-            ).fetchone()
-            if row:
-                return conn, target
-        return None
-
     def _find_msg_tables(self, user: str, conns: List[sqlite3.Connection]) -> List[Tuple[sqlite3.Connection, str]]:
         """定位会话消息表的全部命中分片（同一 Msg_ 表可能拆分在 message_0..N）。"""
         target = "Msg_" + _md5_hex(user.encode())
@@ -1643,6 +2457,13 @@ class WeChatDB:
 
         下一次 _open 会对每份库全量解密重建。media 图片等副产物不受影响。
         """
+        # 复位的另一半：wal_fastpath 进程内增量扫描缓存也保存已解密 WAL 页，
+        # 删了磁盘缓存却留着它会把同一批（可能是坏的）WAL 页注回新缓存。
+        try:
+            from . import wal_fastpath
+            wal_fastpath.clear_cache()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             names = os.listdir(self.workdir)
         except OSError:
@@ -1692,17 +2513,12 @@ class WeChatDB:
                 c.close()
         return found
 
-    def _msg_conn(self, user: str, _retry: bool = True) -> Optional[Tuple[sqlite3.Connection, str]]:
-        """兼容旧接口：只返回第一个命中分片（跨分片场景请用 _msg_conns）。"""
-        found = self._msg_conns(user, _retry=_retry)
-        return found[0] if found else None
-
     def _run_msg_query(self, user: str, build):
         """对消息库执行只读查询；查询到库损坏时清缓存重建并重试一次。
 
         build(tables) -> rows，其中 tables 为 List[(conn, table)]，覆盖该
         会话的全部命中分片（跨分片由调用方合并排序）。
-        _msg_conn 已处理 schema 损坏重建，本方法兜底数据页损坏。
+        _msg_conns 已处理 schema 损坏重建，本方法兜底数据页损坏。
         重试后仍失败则抛原始异常（Listener 捕获后跳过本轮，不阻断运行）。
         找不到该会话返回 None。
         """
@@ -1735,12 +2551,95 @@ class WeChatDB:
     _MSG_ORDER_DESC = "ORDER BY sort_seq DESC, local_id ASC"
     _MSG_ORDER_ASC = "ORDER BY sort_seq ASC, local_id ASC"
 
+    def _warn_once(self, key, msg, *a):
+        """同一条告警只说一次。
+
+        这些读取路径在轮询里每秒都会走一遍，重复的分片错误如果每次都打，
+        日志会被同一条刷屏、把别的信息挤掉。
+        """
+        warned = getattr(self, "_warned_keys", None)
+        if warned is None:
+            warned = self._warned_keys = set()
+        if key in warned or len(warned) >= 500:
+            return
+        warned.add(key)
+        wxlog.warning(msg, *a)
+
+    def _shard_label(self, conn: sqlite3.Connection) -> str:
+        """分片标识：该连接对应的解密缓存库文件名（如 ``message__message_2.db``）。
+
+        ``local_id`` 只在分片内唯一，跨分片会重复（实测本账号 54 个跨分片会话里
+        有 20008 个 ``(会话, local_id)`` 在多片同时命中），因此对外必须给一个
+        能把 ``(user, local_id)`` 钉到唯一一行的字段，``shard`` 就是它。
+        """
+        try:
+            row = conn.execute("PRAGMA database_list").fetchone()
+        except sqlite3.Error:
+            return ""
+        return os.path.basename(row[2] or "") if row and row[2] else ""
+
+    def _name2id_map(self, conn: sqlite3.Connection) -> Dict[int, str]:
+        """本分片的 ``real_sender_id`` 命名空间：``Name2Id.rowid -> username``。
+
+        ``real_sender_id`` 是**消息所在分片**那张 ``Name2Id`` 的 rowid，不是
+        ``message_resource.db.SenderName2Id`` 的 rowid（issue #34）。同一个数字在
+        两张表里、在不同分片里都是不同的人：本机实测自己账号在 message_0/1/2.db 的
+        rowid 分别是 2/4/1，所以「编号 2 = 自己」这类硬编码只在其中一片成立。
+        """
+        try:
+            return {int(rid): (u or "") for rid, u in conn.execute(
+                "SELECT rowid, user_name FROM Name2Id")}
+        except sqlite3.Error:
+            return {}
+
+    def _shard_maps(self, tables) -> Dict[str, Dict[int, str]]:
+        """本次查询涉及的分片各自的发送者映射：``{分片名: {rowid: username}}``。
+
+        必须在连接还开着的时候取（``_run_msg_query`` 收尾就 close 了），所以由各
+        查询方法在同一个 build 回调里一并返回，跟随结果一起交给 :meth:`_msg_row_to_dict`。
+        """
+        out: Dict[str, Dict[int, str]] = {}
+        for conn, _ in tables:
+            lab = self._shard_label(conn)
+            if lab and lab not in out:
+                out[lab] = self._name2id_map(conn)
+        return out
+
+    def sender_username(self, shard: str, sender_id) -> str:
+        """按分片自己的 ``Name2Id`` 把 ``real_sender_id`` 换成 username。
+
+        给「行已经离开查询上下文」的调用方兜底（媒体层拿着一条行单独判断发送者）；
+        解析不到就返回空串——**不回落到别的库去猜**，那正是 issue #34 的名称错位。
+
+        Args:
+            shard: 消息行里的 ``shard`` 字段（解密缓存库名，如 ``message__message_3.db``）。
+            sender_id: 消息行的 ``real_sender_id``。
+        """
+        if not shard or sender_id in (None, ""):
+            return ""
+        try:
+            sid = int(sender_id)
+        except (TypeError, ValueError):
+            return ""
+        for rel in self._message_dbs():
+            if rel.replace(os.sep, "__") != shard:
+                continue
+            conn = self._open(rel)
+            try:
+                return self._name2id_map(conn).get(sid, "")
+            finally:
+                conn.close()
+        return ""
+
     def _shard_rows(self, tables, sql_ext, params=(), order_ext="", per_shard_limit=None):
         """跨分片执行统一 SELECT，返回合并后的 sqlite3.Row 列表（调用方后续排序）。
 
         tables: _run_msg_query 传入的 [(conn, table), ...]。
         分片间 local_id 会重复（每片从 1 起），因此跨分片排序键必须带上
         local_id，不能用跨分片 LIMIT/OFFSET 直查。
+
+        每行额外带 ``shard`` 列（分片库文件名）：合并视图里 ``(local_id, shard)``
+        才是唯一键，调用方要回读某一行时必须带上它，否则会取到别的分片的同号行。
 
         order_ext: 分片内 ORDER BY 子句（如 _MSG_ORDER_DESC）。
         per_shard_limit: 分片内 LIMIT，必须与 order_ext 使用同一排序键。
@@ -1755,15 +2654,23 @@ class WeChatDB:
             limit_sql = " LIMIT %d" % max(0, int(per_shard_limit))
         rows = []
         for conn, table in tables:
+            shard = self._shard_label(conn)
             try:
                 rows += conn.execute(
                     "SELECT local_id, local_type, real_sender_id, create_time, "
                     "message_content, source, packed_info_data, compress_content, "
-                    "server_id, sort_seq FROM %s %s %s%s" % (
+                    "server_id, sort_seq, ? AS shard FROM %s %s %s%s" % (
                         table, sql_ext, order_ext, limit_sql),
-                    params,
+                    (shard,) + tuple(params),
                 ).fetchall()
-            except sqlite3.DatabaseError:
+            except sqlite3.DatabaseError as exc:
+                # 库损坏不能当成「这个分片没有消息」：交给 _run_msg_query
+                # 清缓存重建重试，否则读出来的会话永远少一截还看着像正常。
+                if _is_malformed(exc):
+                    raise
+                self._warn_once(("shard", shard, type(exc).__name__),
+                                "分片 %s 读取失败(%s: %s)，本轮结果不含该分片",
+                                shard or "?", type(exc).__name__, str(exc)[:120])
                 continue
         return rows
 
@@ -1780,22 +2687,31 @@ class WeChatDB:
         非法入参一律**空返回**而不是回落到某个窗口：``limit<=0`` 直接空；
         ``offset<0`` 也空——负数切片的 ``rows[-1:20]`` 在行数不足时会吐出最后
         一条，等于把「参数错了」伪装成「查到了数据」。
+
+        每行带 ``shard``（命中的分片库文件名）：``local_id`` 只在分片内唯一，
+        跨分片会重复。要按 ``(user, local_id)`` 回读某一条（媒体下载等），把
+        ``shard`` 一起传回 :meth:`get_message_row` 才能锁定这一行。
         """
         limit = int(limit)
         offset = int(offset)
         if limit <= 0 or offset < 0:
             return []
         cap = limit + offset
-        rows = self._run_msg_query(
+        got = self._run_msg_query(
             user,
-            lambda tables: self._shard_rows(
-                tables, "", order_ext=self._MSG_ORDER_DESC, per_shard_limit=cap,
+            lambda tables: (
+                self._shard_rows(
+                    tables, "", order_ext=self._MSG_ORDER_DESC, per_shard_limit=cap),
+                self._shard_maps(tables),
             ),
         )
+        if not got:
+            return []
+        rows, maps = got
         if not rows:
             return []
         rows.sort(key=lambda r: r["sort_seq"], reverse=True)
-        return [self._msg_row_to_dict(r) for r in rows[offset:offset + limit]]
+        return [self._msg_row_to_dict(r, maps) for r in rows[offset:offset + limit]]
 
     def get_voice_rows(self, user: str, limit: int = 500,
                        local_id: Optional[int] = None) -> List[dict]:
@@ -1816,7 +2732,8 @@ class WeChatDB:
 
         Returns:
             按 ``sort_seq`` 降序的 dict 列表：``local_id`` / ``server_id`` /
-            ``real_sender_id`` / ``create_time`` / ``sort_seq`` / ``download_status``。
+            ``real_sender_id`` / ``create_time`` / ``sort_seq`` /
+            ``download_status`` / ``shard``。
         """
         want = max(1, int(limit))
         sql_ext = "WHERE local_type=34" + (" AND local_id=?" if local_id else "")
@@ -1826,19 +2743,28 @@ class WeChatDB:
         def _run(tables):
             out = []
             for conn, table in tables:
+                shard = self._shard_label(conn)
                 order = " ORDER BY sort_seq DESC, local_id DESC LIMIT %d" % want
                 try:
-                    out += [dict(r) for r in conn.execute(
+                    out += [dict(r, shard=shard) for r in conn.execute(
                         "SELECT %s, download_status FROM %s %s%s"
                         % (cols, table, sql_ext, order), params)]
-                except sqlite3.Error:
+                except sqlite3.Error as exc:
+                    if _is_malformed(exc):
+                        raise
                     # 这张表没有 download_status（版本差异）→ 退化取值，
                     # 绝不能像通用路径那样 continue 把整个分片的行丢掉
                     try:
-                        out += [dict(r, download_status=None) for r in conn.execute(
+                        out += [dict(r, download_status=None, shard=shard)
+                                for r in conn.execute(
                             "SELECT %s FROM %s %s%s"
                             % (cols, table, sql_ext, order), params)]
-                    except sqlite3.Error:
+                    except sqlite3.Error as exc2:
+                        if _is_malformed(exc2):
+                            raise
+                        self._warn_once(("voice", shard, type(exc2).__name__),
+                                        "分片 %s 语音行读取失败(%s: %s)，本轮结果不含该分片",
+                                        shard or "?", type(exc2).__name__, str(exc2)[:120])
                         continue
             return out
 
@@ -1863,12 +2789,18 @@ class WeChatDB:
         def _run(tables):
             out = []
             for conn, table in tables:
+                shard = self._shard_label(conn)
                 try:
-                    out += [dict(r) for r in conn.execute(
+                    out += [dict(r, shard=shard) for r in conn.execute(
                         "SELECT %s FROM %s WHERE local_type=3 "
                         "ORDER BY sort_seq DESC, local_id DESC LIMIT %d"
                         % (cols, table, want))]
-                except sqlite3.Error:
+                except sqlite3.Error as exc:
+                    if _is_malformed(exc):
+                        raise
+                    self._warn_once(("image", shard, type(exc).__name__),
+                                    "分片 %s 图片行读取失败(%s: %s)，本轮结果不含该分片",
+                                    shard or "?", type(exc).__name__, str(exc)[:120])
                     continue
             return out
 
@@ -1885,6 +2817,7 @@ class WeChatDB:
                         "sort_seq": r.get("sort_seq"),
                         "packed_info": r.get("packed_info_data"),
                         "content": r.get("message_content"),
+                        "shard": r.get("shard", ""),
                         "type": "图片"})
         return out
 
@@ -1893,6 +2826,9 @@ class WeChatDB:
 
         跨分片下 local_id 非全局唯一，同一 local_id 可能对应不同类型消息
         （图片/语音/文本等）。媒体下载分发时需要拿到所有候选再按类型路由。
+
+        每行带 ``shard``：同号同类型也可能分属不同分片（正文不同），路由到
+        具体某个下载方法时把它原样传回，才能拿到这一行而不是别的分片。
         """
         row = self._run_msg_query(
             user,
@@ -1917,39 +2853,68 @@ class WeChatDB:
                 "packed_info": r["packed_info_data"],
                 "compress_content": r["compress_content"],
                 "sort_seq": r["sort_seq"],
+                "shard": _row_get(r, "shard", ""),
             })
         return out
 
     def get_message_row(self, user: str, local_id: int,
-                        local_type: Optional[int] = None) -> Optional[dict]:
+                        local_type: Optional[int] = None,
+                        shard: Optional[str] = None) -> Optional[dict]:
         """按 local_id 读取一条消息的完整原始字段（媒体下载用，含 server_id/packed_info）。
 
         Args:
             local_id: 消息行号。注意跨分片下 local_id 非全局唯一，
                 同一 local_id 可在不同分片对应不同类型消息。
             local_type: 可选，调用方已知消息类型时传入以精确过滤，
-                避免命中其它分片中的同号异类型消息。
+                避免命中其它分片中的同号异类型消息。**类型相同照样会撞**：
+                实测本账号有 10477 组「同号 + 同类型 + 不同正文」，只靠类型
+                筛不掉，需要唯一就用 ``shard``。
+            shard: 可选，分片库文件名——把消息行里的 ``shard`` 字段原样传回
+                即可锁定那一个分片，结果必然唯一。传错名字不会瞎猜：直接返回
+                ``None`` 并告警。
+
+        未指定 ``shard`` 且命中多片时，取 ``sort_seq`` 最新的一条并告警
+        （保持旧行为），因为调用方此刻没法知道自己拿到的是哪一条同号行。
         """
         sql = "WHERE local_id=?"
         params = [local_id]
         if local_type is not None:
             sql += " AND local_type=?"
             params.append(local_type)
-        row = self._run_msg_query(
-            user,
-            lambda tables: self._shard_rows(
-                tables, sql, tuple(params),
-            ),
-        )
+
+        def _build(tables):
+            if shard:
+                tables = [t for t in tables if self._shard_label(t[0]) == shard]
+            return (self._shard_rows(tables, sql, tuple(params)),
+                    self._shard_maps(tables))
+
+        got = self._run_msg_query(user, _build)
+        row = got[0] if got else None
+        maps = got[1] if got else {}
         if not row:
+            if shard:
+                self._warn_once(("shard-miss", user, local_id, shard),
+                                "按 shard=%s 定位 local_id=%s 没命中（会话 %s）："
+                                "分片名写错或该分片没这条消息", shard, local_id, user)
             return None
+        if len(row) > 1:
+            self._warn_once(("amb", user, local_id),
+                            "local_id=%s（会话 %s）在 %d 个分片都有：%s —— 取 sort_seq "
+                            "最新的一条，可能不是你要的那条；要精确请带 shard=",
+                            local_id, user, len(row),
+                            ",".join(sorted({_row_get(r, "shard", "") or "?" for r in row})))
         # 跨分片下 local_id 可能重复（各分片独立计数），取 sort_seq 最新者
         row.sort(key=lambda r: r["sort_seq"], reverse=True)
         row = row[0]
         sender_id = row["real_sender_id"]
         sender_username = ""
-        if sender_id and sender_id != 2:
-            sender_username = self._sender_id_index().get(int(sender_id), "")
+        if sender_id:
+            # 同 :meth:`_msg_row_to_dict`：按本行所在分片的 Name2Id 解析
+            try:
+                sender_username = ((maps or {}).get(
+                    _row_get(row, "shard", "") or {}) or {}).get(int(sender_id), "") or ""
+            except (TypeError, ValueError):
+                sender_username = ""
         return {
             "local_id": row["local_id"],
             "local_type": row["local_type"],
@@ -1962,6 +2927,7 @@ class WeChatDB:
             "packed_info": row["packed_info_data"],
             "compress_content": row["compress_content"],
             "sort_seq": row["sort_seq"],
+            "shard": _row_get(row, "shard", ""),
         }
 
     def _find_media_rows(self, user: str, types: set) -> List[int]:
@@ -1991,20 +2957,25 @@ class WeChatDB:
         稳定合并（先分片顺序），与旧实现逐条一致。
         """
         want = max(0, int(limit))
-        rows = self._run_msg_query(
+        got = self._run_msg_query(
             user,
-            lambda tables: self._shard_rows(
-                tables, "WHERE sort_seq > ?",
-                (since_seq,),
-                order_ext=self._MSG_ORDER_ASC, per_shard_limit=want,
+            lambda tables: (
+                self._shard_rows(
+                    tables, "WHERE sort_seq > ?",
+                    (since_seq,),
+                    order_ext=self._MSG_ORDER_ASC, per_shard_limit=want),
+                self._shard_maps(tables),
             ),
         )
+        if not got:
+            return []
+        rows, maps = got
         if not rows:
             return []
         rows.sort(key=lambda r: r["sort_seq"])
-        return [self._msg_row_to_dict(r) for r in rows[:want]]
+        return [self._msg_row_to_dict(r, maps) for r in rows[:want]]
 
-    def _msg_row_to_dict(self, r) -> dict:
+    def _msg_row_to_dict(self, r, maps: Optional[Dict[str, Dict[int, str]]] = None) -> dict:
         content = r["message_content"]
         mtype = WeChatDB._msg_type_name(r["local_type"])
         if isinstance(content, bytes):
@@ -2024,11 +2995,15 @@ class WeChatDB:
                     content = cc_text
         sender_id = r["real_sender_id"]
         sender_username = ""
-        if sender_id and sender_id != 2:
-            # SenderName2Id 里没有就留空：以前这里拿数字 rowid 去查
-            # contact.username，永远查不到，get_nickname 又把输入原样返回，
-            # 于是 sender_username 里会混进「看起来像用户名的纯数字」。
-            sender_username = self._sender_id_index().get(int(sender_id), "")
+        if sender_id:
+            # 按**本行所在分片**的 Name2Id 解析（issue #34：以前拿
+            # message_resource.SenderName2Id 解析，同一个数字解析成无关的人）。
+            # 解析不到就留空，不拿别的库的编号猜。
+            try:
+                mp = (maps or {}).get(_row_get(r, "shard", "") or {}) or {}
+                sender_username = mp.get(int(sender_id), "") or ""
+            except (TypeError, ValueError):
+                sender_username = ""
         return {
             "local_id": r["local_id"],
             "type": mtype,
@@ -2037,6 +3012,7 @@ class WeChatDB:
             "create_time": r["create_time"],
             "content": content,
             "sort_seq": r["sort_seq"],
+            "shard": _row_get(r, "shard", ""),
         }
 
     @staticmethod
@@ -2413,47 +3389,37 @@ class WeChatDB:
             break
         return idx
 
-    def _sender_id_index(self) -> Dict[int, str]:
-        """消息表 real_sender_id(数字) → 用户名，来自 message_resource.SenderName2Id"""
-        if hasattr(self, '_sender_id_cache') and self._sender_id_cache is not None:
-            return self._sender_id_cache
-        idx: Dict[int, str] = {}
-        for rel, path, _ in self._db_files:
-            if os.path.basename(path) != "message_resource.db":
-                continue
-            conn = self._open(rel)
-            try:
-                for rid, u in conn.execute(
-                    "SELECT rowid, user_name FROM SenderName2Id"
-                ):
-                    if u:
-                        idx[int(rid)] = u
-            finally:
-                conn.close()
-            break
-        self._sender_id_cache = idx
-        return idx
-
     def nickname_map(self, refresh: bool = False) -> Dict[str, str]:
         """``username(wxid) -> 备注或昵称`` 的映射，带进程内缓存。
 
         监听回调里每条消息都要把发送者 wxid 换成能看的名字，逐条查 contact.db 太贵；
-        缓存策略与 :meth:`_sender_id_index` 一致（微信运行期间昵称基本不变）。
+        微信运行期间昵称基本不变，所以进程内缓存一次。
         需要拿最新值时传 ``refresh=True``。
         """
         if refresh or getattr(self, '_nick_cache', None) is None:
             self._nick_cache = self._nickname_index()
         return self._nick_cache
 
-    def _resolve_sender(self, sender_id, sender_index, nicks, self_nick) -> str:
-        if sender_id in (2, "2"):
+    def _resolve_sender(self, sender_id, maps, shard, nicks, self_nick,
+                        own_wxid: str = "") -> str:
+        """``real_sender_id`` → 可显示名字，按**消息所在分片**的 Name2Id 解析。
+
+        issue #34 的两处硬假设都错过：编号 2 不一定是自己（本机各分片里自己账号的
+        rowid 实测是 2/4/1），而全局 ``SenderName2Id`` 里同一个数字是另一个人。
+        解析不到返回空串（未知），不把编号本身当名字吐出去。
+        """
+        if not sender_id:
+            return ""
+        try:
+            sid = int(sender_id)
+        except (TypeError, ValueError):
+            return ""
+        who = ((maps or {}).get(shard) or {}).get(sid, "") or ""
+        if not who:
+            return ""
+        if own_wxid and who == own_wxid:
             return self_nick
-        if isinstance(sender_id, int):
-            u = sender_index.get(sender_id)
-            if u:
-                return nicks.get(u, u)
-        u = str(sender_id)
-        return nicks.get(u, u)
+        return nicks.get(who, who)
 
     @staticmethod
     def _msg_type_name(t: int):
@@ -2551,7 +3517,6 @@ class WeChatDB:
         idx = self._build_md5_index()
         nicks = self._nickname_index()
         self_info = self.get_self_info()
-        sender_index = self._sender_id_index()
         target_md5s = None
         if users:
             target_md5s = {
@@ -2583,12 +3548,15 @@ class WeChatDB:
                 if progress:
                     progress(i, len(order), name)
                 rows = []
+                maps = {}
                 for conn, table in buckets[md5]:
                     try:
+                        lab = self._shard_label(conn)
+                        maps.setdefault(lab, self._name2id_map(conn))
                         rows += conn.execute(
                             "SELECT local_id, local_type, server_id, real_sender_id, "
-                            "create_time, message_content, packed_info_data, sort_seq "
-                            "FROM %s" % table
+                            "create_time, message_content, packed_info_data, sort_seq, "
+                            "? AS shard FROM %s" % table, (lab,)
                         ).fetchall()
                     except sqlite3.DatabaseError:
                         continue
@@ -2597,12 +3565,13 @@ class WeChatDB:
                 rows.sort(key=lambda r: (r["sort_seq"], r["local_id"]))
                 if limit_per_chat:
                     rows = rows[-limit_per_chat:]
+                own_wxid = self.wxid or ""
                 msgs = [
                     dict(
                         self._export_row(r, MSG_TYPE_NAMES),
                         sender_name=self._resolve_sender(
-                            r["real_sender_id"], sender_index, nicks,
-                            self_info.get("nick_name", "我"),
+                            r["real_sender_id"], maps, _row_get(r, "shard", ""),
+                            nicks, self_info.get("nick_name", "我"), own_wxid,
                         ),
                     )
                     for r in rows
@@ -2887,10 +3856,22 @@ class Listener:
         """
         self._all_callback = callback
         self._discover_new = discover
+        # 运行中 discover 到新会话时的水位基线：取当前所有会话最新 sort_seq 的
+        # 最大值。设为 0 会让刚上浮的 500 名之外老会话重放全部历史；用全局基线
+        # 则新会话此后第一条新消息（sort_seq 必然更大）仍会触发回调。
+        baseline = 0
         for s in self.db.get_sessions(limit=500):
-            self._add_global(s["username"])
+            try:
+                msgs = self.db.get_messages(s["username"], limit=1)
+                if msgs:
+                    baseline = max(baseline, int(msgs[0]["sort_seq"]))
+            except Exception:
+                pass
+        self._discover_baseline = baseline
+        for s in self.db.get_sessions(limit=500):
+            self._add_global(s["username"], use_baseline=False)
 
-    def _add_global(self, user: str) -> None:
+    def _add_global(self, user: str, use_baseline: bool = True) -> None:
         """把全局回调挂到某个会话上。
 
         注意**不能**因为「这个会话已经有回调」就跳过：``add_listener`` 是往列表
@@ -2905,7 +3886,14 @@ class Listener:
         existing = self._callbacks.get(user)
         if existing is not None and cb in existing:
             return
-        self.add_listener(user, cb)
+        baseline = getattr(self, '_discover_baseline', None) if use_baseline else None
+        if not getattr(self, '_discover_new', False) or baseline is None:
+            self.add_listener(user, cb)
+            return
+        self._callbacks.setdefault(user, []).append(cb)
+        # 已有更高水位（单独监听推进过或持久化加载）时不能回退到全局基线，
+        # 否则那条会话的历史消息会被重放一遍。
+        self._watermark[user] = max(self._watermark.get(user, 0), baseline)
 
     @property
     def watermark(self) -> Dict[str, int]:
@@ -3146,13 +4134,26 @@ def _locate_account_root(root: Optional[str]) -> Optional[str]:
     return None
 
 
+def _windows_documents_dir() -> Optional[str]:
+    """读取 Windows 当前「文档」目录，兼容共享盘及文件夹重定向。"""
+    try:
+        from pywintypes import error as ShellError
+        from win32com.shell import shell
+    except ImportError:
+        return None
+    try:
+        return shell.SHGetKnownFolderPath(shell.FOLDERID_Documents)
+    except (ShellError, OSError):
+        return None
+
+
 def auto_detect_db_dir() -> Optional[str]:
     """自动定位微信 4.x 数据目录（不同电脑存储位置不同）。
 
     探测顺序：
       1. 微信配置文件（%APPDATA%/%LOCALAPPDATA%，支持 JSON/纯路径/任意文本）；
       2. 注册表；
-      3. 常见默认目录（Documents / 用户主目录）。
+      3. Windows 当前「文档」目录，再回退到用户目录下的 Documents 和用户主目录。
     """
     # 1) 配置文件
     for cfg_dir in _config_candidates():
@@ -3181,7 +4182,8 @@ def auto_detect_db_dir() -> Optional[str]:
             return hit
     # 3) 常见默认目录兜底
     userprofile = os.environ.get("USERPROFILE", "")
-    for base in (os.path.join(userprofile, "Documents"), userprofile):
+    documents = _windows_documents_dir()
+    for base in (documents, os.path.join(userprofile, "Documents"), userprofile):
         hit = _locate_account_root(base)
         if hit:
             return hit

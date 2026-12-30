@@ -51,6 +51,7 @@ import tempfile
 import threading
 import time
 from ctypes import wintypes
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from PIL import Image
@@ -91,6 +92,7 @@ VK_CONTROL = 0x11
 VK_SHIFT = 0x10
 VK_RETURN = 0x0D
 _OCR_OFF_LOGGED = False          # 停用 OCR 的提示只播一次
+_OCR_BACKEND_LOGGED = False      # winsdk/winrt 双缺的提示只播一次
 VK_SPACE = 0x20
 VK_ESCAPE = 0x1B
 VK_DELETE = 0x2E
@@ -109,14 +111,6 @@ class KEYBDINPUT(ctypes.Structure):
     ]
 
 
-class _INPUT_UNION(ctypes.Union):
-    _fields_ = [("ki", KEYBDINPUT)]
-
-
-class INPUT(ctypes.Structure):
-    _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
-
-
 class MOUSEINPUT(ctypes.Structure):
     _fields_ = [
         ("dx", wintypes.LONG),
@@ -126,6 +120,23 @@ class MOUSEINPUT(ctypes.Structure):
         ("time", wintypes.DWORD),
         ("dwExtraInfo", ctypes.c_size_t),
     ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    # SendInput 校验完整 INPUT 大小；仅保留键盘成员会使 64 位结构从 40B 缩成 32B。
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
 
 
 class _MOUSE_UNION(ctypes.Union):
@@ -402,7 +413,30 @@ class ScreenOCR:
     所有依赖 OCR 的功能（guia 的侧栏/搜索/发送按钮兜底、朋友圈元素识别、
     uia_driver 内部的 OCR 兜底）自动退化为「找不到」。这是总闸，放在引擎入口
     是因为调用点分散在三个模块，逐处加开关迟早会漏。
+
+    WinRT 桥双后端（issue #63）：``winsdk`` 停更在 1.0.0b10（wheel 只到
+    cp310，Python 3.11+ 装不上），官方后继 pywinrt 的分包 ``winrt-*`` 与它
+    API 同构、仅模块前缀不同（winsdk.* → winrt.*）。两个都装了优先 winsdk，
+    只装其一就用那个，都没有则 OCR 明确停用。
     """
+
+    @staticmethod
+    def _winrt_modules():
+        """返回 (OcrEngine, BitmapDecoder, StorageFile)；双包都不可用时 None。"""
+        try:
+            from winsdk.windows.media.ocr import OcrEngine
+            from winsdk.windows.graphics.imaging import BitmapDecoder
+            from winsdk.windows.storage import StorageFile
+            return OcrEngine, BitmapDecoder, StorageFile
+        except ImportError:
+            pass
+        try:
+            from winrt.windows.media.ocr import OcrEngine
+            from winrt.windows.graphics.imaging import BitmapDecoder
+            from winrt.windows.storage import StorageFile
+            return OcrEngine, BitmapDecoder, StorageFile
+        except ImportError:
+            return None
 
     @staticmethod
     def available() -> bool:
@@ -417,29 +451,46 @@ class ScreenOCR:
                 wxlog.info('WxParam.ENABLE_OCR=False：OCR 全部停用，相关功能改走 UIA，'
                            '没有 UIA 等价物的操作会明确失败（不盲点坐标）')
             return []
-        from winsdk.windows.media.ocr import OcrEngine
-        from winsdk.windows.graphics.imaging import BitmapDecoder
-        from winsdk.windows.storage import StorageFile
+        mods = ScreenOCR._winrt_modules()
+        if mods is None:
+            global _OCR_BACKEND_LOGGED
+            if not _OCR_BACKEND_LOGGED:
+                _OCR_BACKEND_LOGGED = True
+                wxlog.info('winsdk/winrt 都不可用：OCR 停用（Python 3.11+ 请安装 '
+                           'winrt-runtime 与 winrt-Windows.Media.Ocr 等分包）')
+            return []
+        OcrEngine, BitmapDecoder, StorageFile = mods
 
         async def _run() -> List[Tuple[str, int, int, int, int]]:
-            tmp = os.path.join(tempfile.gettempdir(), 'wechatauto_ocr_tmp.png')
-            image.save(tmp)
-            f = await StorageFile.get_file_from_path_async(tmp)
-            s = await f.open_async(0)
-            dec = await BitmapDecoder.create_async(s)
-            bmp = await dec.get_software_bitmap_async()
-            eng = OcrEngine.try_create_from_user_profile_languages()
-            if eng is None:
-                return []
-            res = await eng.recognize_async(bmp)
-            out = []
-            for line in res.lines:
-                text = line.text.replace(' ', '')
-                if not text:
-                    continue
-                r = line.words[0].bounding_rect
-                out.append((text, int(r.x), int(r.y), int(r.width), int(r.height)))
-            return out
+            # 每次唯一临时文件：固定名在并发 OCR（发送校验 × 朋友圈观察）时会互相覆盖
+            fd, tmp = tempfile.mkstemp(suffix='.png', prefix='wechatauto_ocr_')
+            os.close(fd)
+            try:
+                image.save(tmp)
+                f = await StorageFile.get_file_from_path_async(tmp)
+                s = await f.open_async(0)
+                try:
+                    dec = await BitmapDecoder.create_async(s)
+                    bmp = await dec.get_software_bitmap_async()
+                    eng = OcrEngine.try_create_from_user_profile_languages()
+                    if eng is None:
+                        return []
+                    res = await eng.recognize_async(bmp)
+                    out = []
+                    for line in res.lines:
+                        text = line.text.replace(' ', '')
+                        if not text:
+                            continue
+                        r = line.words[0].bounding_rect
+                        out.append((text, int(r.x), int(r.y), int(r.width), int(r.height)))
+                    return out
+                finally:
+                    s.close()
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
         try:
             return asyncio.run(asyncio.wait_for(_run(), timeout=8))
@@ -471,6 +522,7 @@ class WeChatGUI:
         self._portrait_sidebar_ratio = PORTRAIT_SIDEBAR_RATIO
         self._send_button_ratio = SEND_BUTTON_RATIO
         self.layout_profile = 'wide'      # 由 _update_layout() 按窗口比例刷新
+        self._main_title = title          # 失联重挂时按同一标题重找
         self.main_hwnd = hwnd or self._find_main_window(title)
         if not self.main_hwnd:
             raise RuntimeError('未找到微信主窗口，请确认微信已登录并运行')
@@ -484,6 +536,7 @@ class WeChatGUI:
         self._current_chat = None  # 最近打开的会话名，用于连续发送时复用
         self._last_input_box = None  # 最近一次成功发送的输入框位置，连续发送复用
         self._uia = None  # UIA 引擎（惰性创建，仅当可用时启用）
+        self._uia_window_kind = None  # 已确认类型随窗口绑定保留，树退化时仍能拒绝误操作
         self._uia_tried = False
         self._uia_check_ts = 0.0  # 上次 UIA 自愈检查时间（节流用）
         # 布局校准：显式 calibrate=True 强制重校准；否则加载本机已校准配置，
@@ -892,9 +945,38 @@ class WeChatGUI:
         render = self._find_render_window(top_hwnd)
         if not render:
             render = top_hwnd  # 渲染窗口缺失时回退用窗口矩形
+        pid = self._get_pid(top_hwnd)
+        if top_hwnd != self.main_hwnd or pid != getattr(self, 'pid', None):
+            # 连续发送会跳过 UIA 初始化；换窗时也必须清掉坐标与会话缓存。
+            self._uia = None
+            self._uia_tried = False
+            self._uia_check_ts = 0.0
+            self._uia_window_kind = None
+            self._last_input_box = None
+            self._current_chat = None
+            self._pending_text = None
+            self._cached_db = None
+            self._cached_db_key = None
         self.main_hwnd = top_hwnd
+        self.pid = pid
         self.render_hwnd = render
         self._update_render_rect()
+        return True
+
+    def _reacquire_main_window(self) -> bool:
+        """微信中途退出/更新重启导致 main_hwnd 失效时，重新定位并重挂。
+
+        use_window 是既有重绑原语（换窗清 UIA/输入框/会话缓存的纪律都在
+        里面），这里只补"重新找到新主窗口"这一步——此前长驻进程在这类
+        失联后永远 is_alive()==False，只能整对象重建。
+        """
+        hwnd = self._find_main_window(getattr(self, '_main_title', WX_MAIN_WIN_TITLE))
+        if not hwnd:
+            wxlog.warning('主窗口失联且未能重新定位（微信未运行？）')
+            return False
+        if not self.use_window(hwnd):
+            return False
+        wxlog.info(f'微信主窗口已重挂（新 hwnd 0x{hwnd:x}）——大概率是微信中途重启或更新')
         return True
 
     def _find_chat_window(self, name: str) -> int:
@@ -1109,6 +1191,11 @@ class WeChatGUI:
         可见性仅以主窗口句柄存活判定（不依赖截图白屏采样），
         控件定位走 UIA，不依赖桌面截图。
         """
+        if not self.is_alive():
+            # 句柄已死：微信中途退出/更新重启。先尝试重挂，失败再走原路径
+            # （对死句柄做最小化/置前只会徒劳返回 False）
+            self._last_visible_ok = False
+            self._reacquire_main_window()
         if (getattr(self, '_last_visible_ok', False)
                 and getattr(self, '_last_visible_ts', 0) > time.time() - 15
                 and self.is_alive()):
@@ -1260,6 +1347,10 @@ class WeChatGUI:
         rel = (SIDEBAR_LEFT, int(self.render_h * SIDEBAR_TOP),
                self.sidebar_right, self.render_h)
         lines = self.ocr_zoomed(rel, scale=3) if zoomed else self.ocr(rel)
+        # 会话名字列的右边界：4.2.0 的 OCR 扫描框（sidebar_right，按 4.1 校准的
+        # 0.20）盖到了聊天区左缘，聊天标题（"26级…" x=539）和时间戳（x≈385）
+        # 会混进来。名字列实测 x≈204-263（wide），阈值 0.55 与 find_session 一致。
+        name_col_right = int(self.sidebar_right * 0.55)
         rows = []
         for text, x, y, w, h in lines:
             t = (text or '').strip()
@@ -1267,7 +1358,13 @@ class WeChatGUI:
                 continue
             if x < self.sidebar_right * NAME_COL_MIN_RATIO:   # 头像/图标/角标区
                 continue
+            if x > name_col_right:                            # 聊天区标题/时间戳
+                continue
             if any(k in t for k in ('搜索', '聊天', '通讯录')):
+                continue
+            # 纯时间戳/数字碎片（"00：14"、"[999+条]"）不是会话名；
+            # 4.2.0 侧栏右缘外的时间标记更容易混进 OCR 结果
+            if re.fullmatch(r'[\d０-９\s:：.\-+()\[\]]+', t):
                 continue
             rows.append({'name': t, 'x': x, 'y': y, 'w': w, 'h': h})
         return rows
@@ -1309,9 +1406,16 @@ class WeChatGUI:
         """
         u = self._input._user32
 
+        # 4.2.0 起 OCR 扫描框（sidebar_right）可能盖到聊天区左缘，聊天标题
+        # 与目标会话同名时会混进候选（实测「文件传输助手」标题 x=538 vs
+        # 侧栏名字列 x≈204-263）。会话行只在名字列，按 x 上限剔除标题区。
+        name_col_right = int(self.sidebar_right * 0.55)
+
         def _scan(zoomed: bool = False) -> Optional[Tuple[int, int]]:
             # 按 y 排序，OCR 返回顺序不可靠，保证点击视觉上正确的行
             for row in sorted(self.get_sessions(zoomed=zoomed), key=lambda r: r['y']):
+                if row['x'] > name_col_right:
+                    continue
                 if self._name_matches(row['name'], name):
                     # 行内取随机点，不每次都点正中（rhythm.point 内缩 15%，off 档回正中）
                     return rhythm.point((row['x'], row['y'],
@@ -1332,6 +1436,8 @@ class WeChatGUI:
                 # 每轮只取 y 最靠前的一个命中，避免同轮多个误配行干扰
                 for row in sorted(self.get_sessions(zoomed=zoomed),
                                   key=lambda r: r['y']):
+                    if row['x'] > name_col_right:
+                        continue
                     if self._name_matches(row['name'], name):
                         hits.append((row['y'], row['x'], row['w'], row['h']))
                         break
@@ -1429,6 +1535,17 @@ class WeChatGUI:
                 byte）并重建引擎。
         """
         _UIA_REASSERT_INTERVAL = 30.0   # 秒：退化后的自愈检查节流窗口
+        if self._uia is not None:
+            try:
+                root = self._uia._win
+                bound = (getattr(self._uia, 'hwnd', None) == self.main_hwnd
+                         and (root is None or int(root.NativeWindowHandle) == self.main_hwnd))
+            except Exception:
+                bound = False
+            if not bound:
+                self._uia = None
+                self._uia_tried = False
+                self._uia_check_ts = 0.0
         now = time.time()
         if (not refresh
                 and now - getattr(self, '_uia_check_ts', 0.0) < _UIA_REASSERT_INTERVAL):
@@ -1452,9 +1569,10 @@ class WeChatGUI:
             self._uia_tried = True
             try:
                 from wechatauto.uia_driver import WeChatUIA
-                eng = WeChatUIA()
+                eng = WeChatUIA(hwnd=self.main_hwnd)
                 if eng.ensure_window():
                     self._uia = eng
+                    self._window_kind(eng)
                     wxlog.info('已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）')
                 else:
                     self._uia = None
@@ -1464,6 +1582,16 @@ class WeChatGUI:
                 wxlog.debug('初始化 UIA 引擎失败：%s', e)
         return self._uia
 
+    def _window_kind(self, uia) -> str:
+        """仅复用同一 HWND 已确认的类型，UIA 暂时失效不放开独立窗的 OCR 回退。"""
+        hwnd = getattr(self, 'main_hwnd', None)
+        kind = uia.window_kind() if uia is not None else 'unknown'
+        if kind in ('main', 'chat', 'history'):
+            self._uia_window_kind = (hwnd, kind)
+            return kind
+        known = getattr(self, '_uia_window_kind', None)
+        return known[1] if known and known[0] == hwnd else 'unknown'
+
     def open_chat(self, name: str, exact: bool = False) -> bool:
         """打开指定会话的聊天窗口（优先 UIA，其次 OCR 侧栏/搜索）。
 
@@ -1472,9 +1600,13 @@ class WeChatGUI:
         打开后把 GUI 操作目标切到对应窗口，并验证会话真正打开。
         """
         uia = self._get_uia()
-        if uia is not None and uia.open_chat(name):
-            self._current_chat = name
-            return True
+        kind = self._window_kind(uia)
+        if uia is not None:
+            if uia.open_chat(name):
+                self._current_chat = name
+                return True
+        if kind in ('chat', 'history'):
+            return False
         if not self.ensure_visible():
             wxlog.warning('无法将微信窗口置于前台，尝试继续操作')
         # 优先：右侧面板当前已打开目标会话 → 直接成功
@@ -1673,17 +1805,47 @@ class WeChatGUI:
     # ------------------------------------------------------------------
     # 输入框
     # ------------------------------------------------------------------
+    def _uia_input_box(self) -> Optional[Tuple[int, int, int, int]]:
+        """读取当前窗口的聊天编辑框，转换为渲染相对坐标。"""
+        try:
+            from wechatauto.uia_driver import CHAT_INPUT_AIDS, _aid_hit
+            uia = self._get_uia()
+            if uia is None or uia._win is None:
+                return None
+            # 多开时 UIA 可能找到另一主窗，不能借用它的坐标。
+            if int(uia._win.NativeWindowHandle) != self.main_hwnd:
+                return None
+            edit = uia._chat_input()
+            if (edit is None or edit.IsOffscreen
+                    or not _aid_hit(edit.AutomationId or '', CHAT_INPUT_AIDS)):
+                return None
+            rect = edit.BoundingRectangle
+            box = (rect.left - self.origin_x, rect.top - self.origin_y,
+                   rect.right - self.origin_x, rect.bottom - self.origin_y)
+            x0, y0, x1, y1 = box
+            if 0 <= x0 < x1 <= self.render_w and 0 <= y0 < y1 <= self.render_h:
+                return box
+        except Exception as exc:
+            wxlog.debug('读取聊天输入控件位置失败：%s', exc)
+        return None
+
     def get_input_box(self) -> Optional[Tuple[int, int, int, int]]:
         """自适应输入框检测，返回渲染相对矩形 (x0,y0,x1,y1)。
 
-        原理：输入框是右侧面板底部一块**全宽浅色区**，与上方消息区以一条
+        优先读取当前窗口的真实 UIA 聊天编辑框；不可用时再做像素探测。
+        输入框是右侧面板底部一块**全宽浅色区**，与上方消息区以一条
         约 2px 的浅灰边框线 ((224,224,224)) 分隔。先取若干探针行（自下而上
         在输入框下半部找一行，要求该行在 right_pane_left..render_w 范围内
         白度 >=0.8），再从探针行向上/向下扫描中心竖线确定输入框上下边界。
         探测失败返回 None（不再回退到默认布局，避免在错误坐标上误点）。
         """
+        self._update_render_rect()
+        uia = self._get_uia()
+        if self._window_kind(uia) in ('chat', 'history'):
+            # 独立记录窗没有发送框；独立聊天窗也不能借用主窗比例猜坐标。
+            return self._uia_input_box()
         for _ in range(6):
-            box = self._probe_input_box()
+            box = self._uia_input_box() or self._probe_input_box()
             if box:
                 return box
             time.sleep(0.5)
@@ -1696,16 +1858,13 @@ class WeChatGUI:
             wxlog.info('输入框探测连续失败，自动重新校准布局…')
             self.calibrate_layout()
             for _ in range(3):
-                box = self._probe_input_box()
+                box = self._uia_input_box() or self._probe_input_box()
                 if box:
                     return box
                 time.sleep(0.5)
                 self._update_render_rect()
         wxlog.debug('未检测到输入框')
-        # 兜底：输入框与底部工具栏高度固定，窗口缩放只改变消息区高度。
-        # 实测本机输入框上边 ≈ render_h-391、下边 ≈ render_h-150。
-        return (self.right_pane_left, self.render_h - int(self.render_h * 0.214),
-                self.render_w, self.render_h - int(self.render_h * 0.082))
+        return None
 
     def _probe_input_box(self) -> Optional[Tuple[int, int, int, int]]:
         """探针法定位输入框，失败返回 None。
@@ -1885,7 +2044,10 @@ class WeChatGUI:
         if not box:
             return False
         x0, y0, x1, y1 = box
-        rel = (x0 + 20, y0 + 10, x1 - 20, y0 + 200)
+        # UIA 返回的是编辑控件本身；不能越过它把工具栏图标算成残留文字。
+        rel = (x0 + 20, y0 + 10, x1 - 20, min(y1, y0 + 200))
+        if rel[0] >= rel[2] or rel[1] >= rel[3]:
+            return False
         img = self._grab_screen(self._rel_to_screen(rel))
         px = img.load()
         dark = sum(1 for y in range(0, img.size[1], 2) for x in range(0, img.size[0], 2)
@@ -1925,56 +2087,26 @@ class WeChatGUI:
         return True
 
     def click_send(self, fast: bool = False) -> bool:
-        """发送消息并确认输入框已清空。
+        """只提交一次发送，再等待输入框清空。
 
-        优先回车键（输入框刚粘贴完必已聚焦，回车最可靠）；回车后输入框
-        仍有内容则回退到 OCR 定位「发送」按钮点击。每次操作后都必须确认
-        输入框文本已清空（即消息真正发出），否则重试。
-
-        关键防护：发送前若输入框本无文字，回车等于空发，必须判定失败
-        让上层重试（否则消息未发出却被误判成功）。
-
-        fast=True 时仅回车 + 短等待（分段连续发送用），失败返回 False
-        由 send_msg 回退到完整流程。
+        False 既可能是发送前检查失败，也可能是回车已投递但未确认清空。
+        _send_attempted 区分两者，后者不得由调用方重新输入或提交。
         """
-        # 内容不符时不占用发送节奏（rhythm.gate 会白等一截），也绝不回车。
-        # 待发文本一次性消费：陈旧值会把下一次本来正常的发送误拦下来。
+        self._send_attempted = False
         pending = getattr(self, '_pending_text', None)
         self._pending_text = None
         if not self._pending_text_ok(pending):
             return False
-        rhythm.gate('send')
         box = getattr(self, '_last_input_box', None)
-        if fast:
-            if not self._input_box_has_text(box):
-                return False
-            self._input.key(VK_RETURN)
-            rhythm.nap(0.5)
-            if not self._input_box_has_text(box):
-                return True
+        if not self._input_box_has_text(box):
+            wxlog.debug('发送前输入框无文字，跳过空发')
             return False
-        for attempt in range(3):
-            if not self._input_box_has_text(box):
-                wxlog.debug('发送前输入框无文字，跳过空发')
-                return False
-            self._input.key(VK_RETURN)
-            rhythm.nap(1.0)
-            if not self._input_box_has_text(box):
-                return True
-            wxlog.debug(f'回车发送未生效（attempt={attempt}），改用「发送」按钮')
-            res = self.ocr(self.send_button_region)
-            clicked = False
-            for text, x, y, w, h in res:
-                if '发送' in text:
-                    px, py = rhythm.point((self.origin_x + x, self.origin_y + y,
-                                           self.origin_x + x + w,
-                                           self.origin_y + y + h))
-                    self.wx_click(px, py)
-                    clicked = True
-                    break
-            if not clicked:
-                return False
-            rhythm.nap(1.0)
+        rhythm.gate('send')
+        self._send_attempted = True
+        self._input.key(VK_RETURN)
+        # 清空可能延迟；只轮询，不因像素误判再次按回车或点发送。
+        for attempt in range(1 if fast else 3):
+            rhythm.nap(0.5 if fast or attempt else 1.0)
             if not self._input_box_has_text(box):
                 return True
         return False
@@ -1991,26 +2123,38 @@ class WeChatGUI:
         Returns:
             WxResponse
 
-        整条流程带总时限（默认 75s）：打开会话 / 输入 / 发送任一步偶发
-        失败时重试；已发送但 DB 未落库时轮询等待确认，不重复发送。
+        打开会话和输入阶段允许在 75s 内重试；提交发送后只等待确认，
+        结果不确定时明确失败，不重新投递同一条消息。
         """
+        uia = self._get_uia()
+        kind = self._window_kind(uia)
+        if kind == 'history':
+            return WxResponse.failure('聊天记录窗口不支持发送消息，请绑定聊天窗口')
+        if kind == 'chat':
+            if uia is None:
+                return WxResponse.failure('独立聊天窗口 UIA 暂不可用，未尝试坐标回退')
+            if who and not uia.open_chat(who):
+                return WxResponse.failure('目标与绑定的独立聊天窗口不一致')
         # 快速路径：连续发送同一会话（如分段回复）时，复用已探测的输入框，
-        # 跳过 ensure_visible / 会话重检 / 重复探测与截图确认，失败自动回退完整流程。
-        if (not verify and who
+        # 发送前失败才回退完整流程；投递回车后无法确认时禁止重新发送。
+        if (kind != 'chat' and not verify and who
                 and who == getattr(self, '_current_chat', None)
                 and getattr(self, '_last_input_box', None) is not None
-                and self.input_text(text, box=self._last_input_box, fast=True)
-                and self.click_send(fast=True)):
-            return WxResponse.success(f'消息已发送：{text}', data={'content': text})
-        # 水位必须在任何 UI 动作之前拍：一旦发出去，DB 顶部就已经包含新行了。
+                and self.input_text(text, box=self._last_input_box, fast=True)):
+            if self.click_send(fast=True):
+                return WxResponse.success(f'消息已发送：{text}', data={'content': text})
+            if self._send_attempted:
+                return WxResponse.failure('已尝试发送但结果未确认，为避免重复发送不再自动重试',
+                                          data={'content': text})
+        # 水位必须在提交发送之前拍：一旦发出去，DB 顶部就已经包含新行了。
         mark = self._send_watermark(who) if verify else None
         # UIA 路径：热激活后可直接输入+回车发送，无 OCR 抖动，最快。
-        uia = self._get_uia()
         if uia is not None:
             already = (not who) or uia.current_chat() == who
             if already or uia.open_chat(who):
                 sent = uia.send_text(text)
-                if not sent and already:
+                if (kind != 'chat' and not sent
+                        and not getattr(uia, '_send_attempted', False) and already):
                     # current_chat 读的是常驻控件：主窗切到朋友圈页以后，它照样
                     # 返回同一个会话名，于是 open_chat（内含 back_to_chat_tab）被
                     # 整个跳过，send_text 在没有输入框的页面上直接失败——表现就是
@@ -2018,17 +2162,20 @@ class WeChatGUI:
                     # 一次「微信」栏再发；只在第一次失败时做一次，不循环。
                     if uia.back_to_chat_tab() and uia.send_text(text):
                         sent = True
+                if not sent and getattr(uia, '_send_attempted', False):
+                    return WxResponse.failure('已尝试发送但结果未确认，为避免重复发送不再自动重试',
+                                              data={'content': text})
                 if sent:
                     if not verify:
                         return WxResponse.success(f'消息已发送：{text}', data={'content': text})
-                    if self._verify_sent(text, who, after=mark):
+                    if self._wait_landed(text, who, mark):
                         return WxResponse.success(f'消息已发送并确认：{text}', data={'content': text})
-                    wait_until = time.time() + 8
-                    while time.time() < wait_until:
-                        time.sleep(1.0)
-                        if self._verify_sent(text, who, after=mark):
-                            return WxResponse.success(f'消息已发送并确认：{text}', data={'content': text})
-                    return WxResponse.failure('消息已操作发送，但数据库未确认', data={'content': text})
+                    return WxResponse.failure(
+                        '消息已操作发送，但数据库未确认（等了 %gs）'
+                        % WxParam.DB_VERIFY_TIMEOUT, data={'content': text})
+        if kind == 'chat':
+            return WxResponse.failure('独立聊天窗口 UIA 发送失败，未尝试坐标回退',
+                                      data={'content': text})
         if not self.ensure_visible():
             return WxResponse.failure('微信窗口不可见（可能锁屏/会话断开）')
         self._last_input_box = None
@@ -2057,30 +2204,67 @@ class WeChatGUI:
                 wxlog.debug(f'输入文字失败（attempt={attempt}），重试')
                 continue
             if not self.click_send():
+                if self._send_attempted:
+                    return WxResponse.failure('已尝试发送但结果未确认，为避免重复发送不再自动重试',
+                                              data={'content': text})
                 stuck = '发送点击没生效（输入框没清空）'
                 wxlog.debug(f'点击发送未确认清空输入框（attempt={attempt}），重试')
                 continue
             if not verify:
                 return WxResponse.success(f'消息已发送：{text}', data={'content': text})
-            if self._verify_sent(text, who, after=mark):
+            if self._wait_landed(text, who, mark):
                 return WxResponse.success(f'消息已发送并确认：{text}', data={'content': text})
-            # 可能已发送但 DB 异步落库，轮询确认，不重发避免重复
-            wait_until = time.time() + 8
-            while time.time() < wait_until:
-                time.sleep(1.0)
-                if self._verify_sent(text, who, after=mark):
-                    return WxResponse.success(f'消息已发送并确认：{text}', data={'content': text})
-            return WxResponse.failure('消息已操作发送，但数据库未确认', data={'content': text})
+            return WxResponse.failure(
+                '消息已操作发送，但数据库未确认（等了 %gs）'
+                % WxParam.DB_VERIFY_TIMEOUT, data={'content': text})
         return WxResponse.failure('发送失败：多次重试未完成（最后一次卡在：%s%s）'
                                   % (stuck,
                                      '' if uia is not None
                                      else '；UIA 没起来，全程走的 OCR'))
 
     def _get_db(self):
-        """惰性创建并复用 WeChatDB（密钥提取/解密较慢，避免每次校验都重建）。"""
-        if getattr(self, '_cached_db', None) is None:
-            from wechatauto.db import WeChatDB
-            self._cached_db = WeChatDB()
+        """回读库跟随窗口进程持有的账号，不能用目录新旧时间猜归属。"""
+        import psutil
+        from wechatauto.db import WeChatDB, auto_detect_db_dir
+
+        pid = self._get_pid(self.main_hwnd)
+        if not pid or pid != self.pid:
+            self._cached_db = None
+            self._cached_db_key = None
+            raise RuntimeError('微信窗口进程已失效或变化，请重新绑定窗口')
+        db_dir = auto_detect_db_dir()
+        if not db_dir:
+            raise RuntimeError('未找到微信数据库目录，无法确认窗口账号')
+        root = Path(db_dir).resolve()
+        accounts = set()
+        try:
+            opened = psutil.Process(pid).open_files()
+        except (psutil.Error, OSError) as exc:
+            # 枚举失败后归属不再可信；清掉旧库，待下次重新确认账号。
+            self._cached_db = None
+            self._cached_db_key = None
+            raise RuntimeError('无法唯一确认微信窗口的数据库账号，不使用自动选择的其他账号') from exc
+        # 每次校验重新确认归属：同一进程退出重登后，不能复用旧账号缓存。
+        for item in opened:
+            try:
+                parts = Path(item.path).resolve().relative_to(root).parts
+            except ValueError:
+                continue
+            if (len(parts) >= 3 and parts[1].lower() == 'db_storage'
+                    and (root/parts[0]/'db_storage').is_dir()):
+                accounts.add(parts[0])
+        if len(accounts) != 1:
+            raise RuntimeError('无法唯一确认微信窗口的数据库账号，不使用自动选择的其他账号')
+        account = accounts.pop()
+        key = (self.main_hwnd, pid, str(root), account)
+        if getattr(self, '_cached_db_key', None) != key:
+            self._cached_db = None
+            self._cached_db_key = None
+            db = WeChatDB(db_dir=str(root), account=account)
+            if db.account != account:
+                raise RuntimeError('数据库读取器切换了账号，与微信窗口归属不一致')
+            self._cached_db = db
+            self._cached_db_key = key
         return self._cached_db
 
     def _verify_usernames(self, who: Optional[str]) -> List[str]:
@@ -2131,6 +2315,24 @@ class WeChatGUI:
         except Exception as e:
             _log_swallowed('发送水位读取', e)
         return None
+
+    def _wait_landed(self, text: str, who: Optional[str],
+                     after: Optional[dict] = None, mode: str = 'exact') -> bool:
+        """回读确认落库；一次没读到就按 ``WxParam.DB_VERIFY_INTERVAL`` 轮询到上限。
+
+        微信写库是异步的，「读到第一下没有」不等于「没发出去」。间隔和上限都是
+        可调项（默认 1 秒一次、最多 8 秒，就是原来写死的那两个数）；把上限设成
+        0 就退化成「只读一次」。每读一次都要走一遍解密+查询，所以间隔不是越小越好。
+        """
+        gap = max(0.01, float(WxParam.DB_VERIFY_INTERVAL))
+        until = time.time() + max(0.0, float(WxParam.DB_VERIFY_TIMEOUT))
+        while True:
+            if self._verify_sent(text, who, mode=mode, after=after):
+                return True
+            left = until - time.time()
+            if left <= 0:
+                return False
+            time.sleep(min(gap, left))
 
     def _verify_sent(self, text: str, who: Optional[str], mode: str = 'exact',
                      after: Optional[dict] = None) -> bool:
@@ -2228,14 +2430,20 @@ class WeChatGUI:
                                    box: Optional[Tuple[int, int, int, int]] = None) -> bool:
         """聚焦输入框 → 粘贴文件 → 检测草稿就绪 → 回车发送。
 
-        图片草稿为彩色像素、文件为灰色卡片。图片粘贴偶发失效，
-        采用「重新聚焦 + 重新粘贴」重试循环提升可靠性。
+        4.2.0 起真键盘 Ctrl+V 不再进入输入框（SetFocus 后硬件键盘焦点
+        不落在控件上），粘贴改走 UIA SendKeys（控件级投递，不吃前台）；
+        草稿判据用输入框 Value 读回 U+FFFC（对象替换符），替代旧的
+        彩色像素扫描——4.2.0 里那条扫描带会盖住聊天区彩色气泡恒报 True。
+        UIA 不可用时退回旧的真键盘路径（4.1.x 仍然有效）。
 
         box 可传入已探测好的输入框（连续发送附件时复用，避免重复探测）。
         """
         if not os.path.isfile(path):
             wxlog.debug(f'文件不存在：{path}')
             return False
+        edit = self._uia_edit_control()
+        if edit is not None:
+            return self._paste_attachment_and_send_uia(edit, path)
         is_image = path.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'))
         if box is None:
             box = self.get_input_box()
@@ -2263,6 +2471,64 @@ class WeChatGUI:
         self._input.key(VK_RETURN)
         rhythm.nap(1.5)
         return True
+
+    def _uia_edit_control(self):
+        """拿当前会话输入框的 UIA 控件；多开窗口不匹配或树不可用时 None。"""
+        try:
+            uia = self._get_uia()
+            if uia is None or uia._win is None:
+                return None
+            if int(uia._win.NativeWindowHandle) != self.main_hwnd:
+                return None
+            return uia._chat_input()
+        except Exception as exc:
+            wxlog.debug('读取输入框控件失败：%s', exc)
+            return None
+
+    def _paste_attachment_and_send_uia(self, edit, path: str) -> bool:
+        """UIA 通路粘贴附件并发送（4.2.0 起的主路径）。"""
+        if not self.copy_files_to_clipboard([path]):
+            return False
+        time.sleep(0.3)
+        try:
+            edit.SetFocus()
+            edit.SendKeys('{Ctrl}a{Delete}', waitTime=0.1)
+            for attempt in range(3):
+                edit.SendKeys('{Ctrl}v', waitTime=0.1)
+                draft_ok = self._uia_has_draft(edit, wait=4.0)
+                wxlog.debug(f'UIA 粘贴尝试 {attempt + 1} 草稿检测：{draft_ok}')
+                if draft_ok:
+                    break
+            else:
+                wxlog.warning('UIA 粘贴 3 次仍未检测到附件草稿，不回车')
+                return False
+        except Exception as exc:
+            wxlog.debug('UIA 粘贴投递失败：%s', exc)
+            return False
+        rhythm.gate('send-file')
+        edit.SendKeys('{Enter}', waitTime=0.1)
+        rhythm.nap(1.5)
+        return True
+
+    def _uia_has_draft(self, edit, wait: float = 4.0) -> bool:
+        """轮询输入框 Value 是否出现附件草稿标记 U+FFFC（对象替换符）。
+
+        微信把粘贴的图片/文件作为内嵌对象塞进编辑框，文本层表现为一个
+        U+FFFC；空框读回 ''。控件不暴露 Value 时返回 True（不误拦）。
+        """
+        deadline = time.time() + wait
+        last = None
+        while time.time() < deadline:
+            try:
+                val = edit.GetValuePattern().Value
+                last = val
+                if val and '\ufffc' in val:
+                    return True
+            except Exception:
+                return True
+            time.sleep(0.3)
+        wxlog.debug(f'草稿检测失败：value={last!r}')
+        return False
 
     def _input_box_has_color_draft(self, box: Optional[Tuple[int, int, int, int]] = None,
                                    wait: float = 8.0) -> bool:
@@ -2376,8 +2642,9 @@ class WeChatGUI:
                                 before_seq: int = 0) -> bool:
         try:
             db = self._get_db()
+            own = db.get_self_info()['username']
             if not who:
-                who = db.get_self_info()['username']
+                who = own
             else:
                 hits = db.search_contact(who)
                 if hits:
@@ -2394,7 +2661,9 @@ class WeChatGUI:
             while time.time() < deadline:
                 # 优先：发送后出现了 sort_seq 更大的同类型消息（图片消息无文件名，只能靠它）
                 for m in db.get_new_messages(who, since_seq=before_seq, limit=8):
-                    if m.get('sender_id') != 2 or m.get('type') != expect_type:
+                    sender = m.get('sender_username') or db.sender_username(
+                        m.get('shard', ''), m.get('sender_id'))
+                    if sender != own or m.get('type') != expect_type:
                         continue
                     # 文件消息再做文件名匹配，图片消息仅凭类型+时序
                     if is_image:
@@ -2425,57 +2694,12 @@ class WeChatGUI:
 
     def reply_msg(self, text: str, who: Optional[str] = None,
                   target_text: Optional[str] = None, verify: bool = False) -> WxResponse:
-        """回复最近一条消息（悬停消息 → 点击「回复」→ 输入 → 发送）。
+        """回复指定/最近一条消息，复用微信的「引用」发送流程。
 
-        target_text 用于在 OCR 结果中匹配目标消息（可选）。
+        target_text 按可见原文唯一定位；找不到或有多个候选时不发送。
+        省略时沿用最近消息定位，不提供按消息 ID 精确引用。
         """
-        # 回复落库的正文带有被回复消息的包装，逐字相等判不了，用包含匹配；
-        # 水位保证「上一次发过的同一句话」不会被当成这一次的确认。
-        mark = self._send_watermark(who) if verify else None
-        if not self.ensure_visible():
-            return WxResponse.failure('微信窗口不可见（可能锁屏/会话断开）')
-        if who:
-            self.open_chat(who)
-            time.sleep(0.8)
-        y = self._last_message_y()
-        if y is None:
-            return WxResponse.failure('未检测到消息区域')
-        u = self._input._user32
-        u.SetCursorPos(self.origin_x + (self.render_w + self.right_pane_left) // 2,
-                       self.origin_y + y)
-        time.sleep(0.8)
-        # OCR 悬停工具栏（回复/引用等图标）
-        region = (self.right_pane_left, y - 60, self.render_w, y + 40)
-        items = self.ocr(region)
-        click_pt = None
-        for text, x, yy, w, h in items:
-            if '回复' in text or '引用' in text or '转发' in text:
-                click_pt = rhythm.point((x, yy, x + w, yy + h))
-                break
-        if not click_pt:
-            wxlog.debug('未识别到回复工具栏，尝试右键菜单')
-            # 这一击的目标是**消息气泡**，不是控件矩形：气泡不铺满面板宽度，
-            # 抖 x 会点到空白处（右键菜单里就没有「回复」了），所以故意不抖。
-            self.wx_click(self.origin_x + (self.render_w + self.right_pane_left) // 2,
-                                    self.origin_y + y, right=True)
-            time.sleep(0.6)
-            menu = self.ocr((self.right_pane_left, y, self.render_w, self.render_h))
-            for text, x, yy, w, h in menu:
-                if '回复' in text:
-                    click_pt = rhythm.point((x, yy, x + w, yy + h))
-                    break
-        if not click_pt:
-            return WxResponse.failure('未找到回复入口')
-        self.wx_click(self.origin_x + click_pt[0], self.origin_y + click_pt[1])
-        time.sleep(0.6)
-        if not self.input_text(text):
-            return WxResponse.failure('输入回复内容失败')
-        self.click_send()
-        if verify:
-            ok = self._verify_sent(text, who, mode='contains', after=mark)
-            return (WxResponse.success(f'回复已发送并确认：{text}', data={'content': text})
-                    if ok else WxResponse.failure('回复已操作发送，但数据库未确认', data={'content': text}))
-        return WxResponse.success(f'回复已发送：{text}', data={'content': text})
+        return self.quote_msg(text, who=who, target_text=target_text, verify=verify)
 
     def _locate_last_message_pt(self, y: int) -> Optional[Tuple[int, int]]:
         """OCR 实测最近一条消息的文本中心（横坐标实测而不是估算中心）。
@@ -2504,52 +2728,80 @@ class WeChatGUI:
                   target_text: Optional[str] = None, verify: bool = False) -> WxResponse:
         """引用指定/最近一条消息（右键 → 菜单「引用」→ 输入 → 发送）。
 
-        target_text 用于 OCR 定位要引用的消息文案（可选）；省略时引用最近一条。
+        target_text 与 OCR 使用相同的空格处理；匹配多条时失败，避免引用错人。
+        省略 target_text 时引用最近一条。
         """
         # 引用消息落库的正文里还包着被引用那条，只能包含匹配；水位见 _send_watermark。
         mark = self._send_watermark(who) if verify else None
         if not self.ensure_visible():
             return WxResponse.failure('微信窗口不可见（可能锁屏/会话断开）')
         if who:
-            self.open_chat(who)
+            if not self.open_chat(who):
+                return WxResponse.failure(f'无法打开会话：{who}')
             time.sleep(0.8)
         box = self.get_input_box()
-        msg_bottom = box[1] if box else int(self.render_h * 0.8)
+        if box is None:
+            return WxResponse.failure('未检测到聊天输入框，无法确定消息扫描范围')
+        msg_bottom = box[1]
         if target_text:
             items = self.ocr((self.right_pane_left, 100, self.render_w, msg_bottom))
-            pt = None
-            for t, x, yy, w, h in items:
-                if target_text in t:
-                    pt = (x + w // 2, yy + h // 2)
-                    break
-            if not pt:
+            # ScreenOCR 会去掉 ASCII 空格，调用参数必须采用相同规则。
+            target = target_text.replace(' ', '')
+            if not target.strip():
+                return WxResponse.failure('要引用的消息文字不能为空白')
+            matches = [(x + w // 2, yy + h // 2) for t, x, yy, w, h in items
+                       if target in t.replace(' ', '')]
+            if not matches:
                 return WxResponse.failure(f'未找到要引用的消息：{target_text}')
+            if len(matches) != 1:
+                return WxResponse.failure('多条可见文字匹配引用目标，无法唯一定位要引用的消息')
+            pt = matches[0]
         else:
-            y = self._last_message_y()
-            if y is None:
-                return WxResponse.failure('未检测到消息区域')
-            hit = self._locate_last_message_pt(y)
-            if hit is None:
-                return WxResponse.failure('未定位到最近一条消息')
-            pt = hit
+            # UIA 优先：最新消息行取真实控件矩形 + 像素重心（表情/贴纸/图片
+            # 同样有行控件与像素）；OCR 方案在最后一条是表情时带内只剩上一行
+            # 昵称，右键点空到气泡左上角（issue #49）。
+            uia = self._get_uia()
+            pos = None
+            if (uia is not None and uia._win is not None
+                    and int(uia._win.NativeWindowHandle) == self.main_hwnd):
+                pos = uia._latest_message_point()
+            if pos is not None:
+                pt = (pos[0] - self.origin_x, pos[1] - self.origin_y)
+            else:
+                y = self._last_message_y()
+                if y is None:
+                    return WxResponse.failure('未检测到消息区域')
+                hit = self._locate_last_message_pt(y)
+                if hit is None:
+                    return WxResponse.failure('未定位到最近一条消息')
+                pt = hit
         # 右键点击目标消息，弹出操作菜单
         # 用 SendInput（而非 mouse_event）：微信渲染窗口对 mouse_event 的
         # 右键不响应，SendInput 可直接命中弹出菜单（原图那次的同类修复）。
         self._input.send_input_click(self.origin_x + pt[0], self.origin_y + pt[1], right=True)
         time.sleep(0.7)
-        menu = self.ocr((self.right_pane_left, max(80, pt[1] - 200), self.render_w, self.render_h))
-        click_pt = None
-        for t, x, yy, w, h in menu:
-            if '引用' in t:
-                click_pt = rhythm.point((x, yy, x + w, yy + h))
-                break
-        if not click_pt:
-            return WxResponse.failure('未找到「引用」菜单项')
-        self.wx_click(self.origin_x + click_pt[0], self.origin_y + click_pt[1])
+        # OCR 可能把「引用」和相邻菜单行的坐标合并，优先复用真实菜单控件。
+        uia = self._get_uia()
+        item = None
+        if uia is not None and uia._win is not None:
+            if int(uia._win.NativeWindowHandle) == self.main_hwnd:
+                item = uia._uia_find_menu_item('引用')
+        if item is not None:
+            if not uia._uia_click_menu_item(item):
+                return WxResponse.failure('点击「引用」菜单项失败')
+        else:
+            menu = self.ocr((self.right_pane_left, max(80, pt[1] - 200), self.render_w, self.render_h))
+            # 只接受菜单文字本身，正文中含「引用」不能当作菜单项。
+            matches = [(x, yy, x + w, yy + h) for t, x, yy, w, h in menu if t.strip() == '引用']
+            if len(matches) != 1:
+                return WxResponse.failure('未唯一定位到「引用」菜单项')
+            click_pt = rhythm.point(matches[0])
+            self.wx_click(self.origin_x + click_pt[0], self.origin_y + click_pt[1])
         time.sleep(0.8)
         if not self.input_text(text):
             return WxResponse.failure('输入引用内容失败')
-        self.click_send()
+        if not self.click_send():
+            return WxResponse.failure('引用内容未通过发送前检查或发送失败')
         if verify:
             ok = self._verify_sent(text, who, mode='contains', after=mark)
             return (WxResponse.success(f'引用已发送并确认：{text}', data={'content': text})

@@ -50,6 +50,7 @@ except Exception:                                   # pragma: no cover
     _HAS_WIN32 = False
 
 from wechatauto import rhythm
+from wechatauto import accessibility as _acc
 from wechatauto.logger import wxlog
 from wechatauto.param import WxParam
 
@@ -72,19 +73,20 @@ CHAT_INPUT_AID = "chat_input_field"                # 输入框；其 .Name == �
 # （文件传输助手 → Name = "文件传输助手按住鼠标 语音输入文字"）。不剥掉的话
 # 全库那些 ``current_chat() == who`` 比较统统失效：会话明明已经打开，open_chat
 # 照样返回 False，发送被推去走 OCR/坐标路径（慢且更易错）。
+# 2026-10-13 升到 4.1.15.53，同一颗键的文案换成「长按鼠标 语音输入」，逐字抄文案的
+# 字面表整表失配、症状原样复发——所以按形状匹配这一族（(长按|按住)鼠标 + 语音输入 +
+# 可选「文字」，裸的「语音输入文字」也在同一个模式里），不再记平台文案。
 # 未命中任何尾巴就原样返回，行为与剥之前的版本一致。
-CHAT_NAME_SUFFIXES = ("按住鼠标 语音输入文字", "按住鼠标语音输入文字", "语音输入文字")
+CHAT_NAME_TAIL = re.compile(r"(?:(?:长按|按住)鼠标\s*)?语音输入(?:文字)?$")
 
 
 def _clean_chat_name(name: Optional[str]) -> Optional[str]:
     if not name:
         return None
     stripped = name.strip()
-    for suffix in CHAT_NAME_SUFFIXES:
-        if stripped.endswith(suffix):
-            head = stripped[:-len(suffix)].strip()
-            if head:
-                return head
+    head = CHAT_NAME_TAIL.sub("", stripped).strip()
+    if head:
+        return head
     return stripped or None
 # 行内表情码：微信输入框把 [微笑] 这类代码渲染成 1 个 U+FFFC 对象占位符
 # （2026-10-04 实测 4.1.15.13），发送前回读比对时要按这个折算。
@@ -98,17 +100,27 @@ _STICKER_CODE = re.compile(r"\[[^\[\]]{1,10}\]")
 # 新增候选元组 + 容错匹配（精确 / 点分段相等 / 结尾匹配）+ 结构兜底。
 # ---------------------------------------------------------------------------
 MAIN_CLASSES = ("mmui::MainWindow",)
+CHAT_WINDOW_CLASSES = ("mmui::ChatSingleWindow",)
+HISTORY_WINDOW_CLASSES = ("mmui::SearchMsgUniqueChatWindow",)
 LOGIN_CLASSES = ("mmui::LoginWindow",)
 MAIN_NAME_HINTS = ("微信", "Weixin")               # 标题按“包含”匹配（新版可能带未读数）
 SEARCH_EDIT_CLASSES = ("mmui::XValidatorTextEdit",)
+# 「搜索」输入框在 4.1.15 有三处：左上会话搜索、聊天记录搜索、群成员面板搜索。
+# 只有**会话搜索**能打开会话；后两处都在 ChatDetailView 子树里，误选它们会让
+# open_chat 把词打进聊天搜索/群成员搜索里，然后报「会话打不开」。
+SEARCH_EDIT_EXCLUDE_ANCESTORS = (
+    "mmui::ChatDetailView",
+    "mmui::ChatMessagePage",
+    "mmui::ChatTitleBarMasterView",
+    "mmui::ChatRoomMemberInfoView",
+    "mmui::ChatInfoView",
+)
 SESSION_LIST_AIDS = ("session_list",)
+SEARCH_POPOVER_CLASS = "mmui::SearchContentPopover"   # 搜索下拉弹层（主窗子树里的 WindowControl）
 SEARCH_LIST_AIDS = ("search_list",)
 CHAT_INPUT_AIDS = ("chat_input_field",)
 SNS_LIST_CLASSES = ("mmui::TimeLineListView",)
 SNS_LIST_AIDS = ("sns_list",)
-
-# 「扫不到可用窗口」这类失败每种原因一个进程只警告一次（长驻进程每轮都扫）
-_GATE_BLOCK_WARNED = set()
 
 # 左侧导航栏（4.1.13 实测）：MainTabBar 下四个 XTabBarItem，顺序固定
 # 微信/通讯录/收藏/发现。tab 自己读不到选中态（ButtonControl，既不支持
@@ -147,22 +159,58 @@ def _aid_hit(aid: str, candidates) -> bool:
     return False
 
 
-def _find_by(root, pred, max_depth: int = 40):
-    """子树里找第一个满足 pred 的控件（新旧版结构差异的兜底定位手段）。"""
+def _control_key(control):
+    """不同 Python 包装对象仍可能指向同一个 UIA 元素。"""
+    try:
+        runtime_id = tuple(control.GetRuntimeId())
+        if runtime_id:
+            return ('uia', runtime_id)
+    except Exception:
+        pass
+    return ('object', id(control))
+
+
+def _find_by(root, pred, max_depth: int = 40, *, deadline=None, preorder=False):
+    """按 RuntimeId 去重；deadline 限制遍历，不中断单次底层 COM 调用。"""
     if root is None:
         return None
     stack = [(root, 0)]
+    seen = set()
     while stack:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         el, d = stack.pop()
         if d > max_depth:
             continue
+        key = _control_key(el)
+        if key in seen:
+            wxlog.debug('跳过重复 UIA 节点，避免控件树循环')
+            continue
+        seen.add(key)
         try:
             if pred(el):
                 return el
         except Exception:
             pass
+        if d >= max_depth or (deadline is not None and time.monotonic() >= deadline):
+            continue
         try:
-            for k in el.GetChildren():
+            # GetChildren 内部无界读取 NextSibling，必须在同级枚举时也检查循环。
+            children = []
+            siblings = set()
+            child = el.GetFirstChildControl()
+            while child is not None:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                child_key = _control_key(child)
+                if child_key in siblings:
+                    wxlog.debug('终止循环的 UIA 兄弟节点枚举')
+                    break
+                siblings.add(child_key)
+                if child_key not in seen:
+                    children.append(child)
+                child = child.GetNextSiblingControl()
+            for k in reversed(children) if preorder else children:
                 stack.append((k, d + 1))
         except Exception:
             pass
@@ -175,111 +223,6 @@ SECTION_HEADERS = {
     "聊天记录", "收藏", "功能", "小程序", "最近使用过的小程序", "视频号",
     "企业微信联系人", "朋友圈", "搜索网络结果", "企业微信",
 }
-
-# ---------------------------------------------------------------------------
-# 无障碍“屏幕阅读器”系统标志 / Qt accessibility gate
-# ---------------------------------------------------------------------------
-SPI_GETSCREENREADER = 0x0046
-SPI_SETSCREENREADER = 0x0047
-SPIF_SENDCHANGE = 0x02
-
-# 微信内置 Qt accessibility gate：QAccessible 查询前会检查一个运行时 active
-# byte。冷启动未启用读屏时该 byte 为 0，WM_GETOBJECT 只能拿到 Qt 外壳；
-# 热写为 1 后当前进程立即返回 mmui provider，无需重启微信。优先从 Weixin.dll
-# 自动扫描该 byte 的 RVA，下面的版本表仅作扫描失败时的兜底。
-QACCESSIBLE_ACTIVE_RVA_BY_VERSION = {
-    "4.1.11.22": 0x0A1E7DB8,
-    "4.1.13.65": 0x0AE2B0C8,   # 2026-09-12 实测：热写后 mmui 树立即物化
-    "4.1.15.13": 0x0B135C38,   # 2026-09-23 实测：扫描得出，热写后校验通过
-}
-QACCESSIBLE_CORE_STRING = b"qt.accessibility.core"
-QACCESSIBLE_GATE_PATTERN = re.compile(
-    rb"\x48\x85\xc9\x0f\x84....\x80\x3d(?P<disp>.{4})"
-    rb"\x00\x0f\x84",
-    re.DOTALL,
-)
-
-# 已验证的 gate RVA：按 Weixin.dll 身份（版本目录+大小+mtime）缓存。
-# 好处：换版本后优先使用上次真正生效过的地址；命中时无需重扫 198MB DLL。
-# 这份表同时落盘（见下），否则每个新进程都要重付扫描成本。
-_VERIFIED_GATE_RVA: Dict[str, int] = {}
-
-
-def _dll_identity(dll_path: str) -> str:
-    """Weixin.dll 身份串：版本目录 + 文件大小 + mtime（升级/热更新可区分）。"""
-    try:
-        st = os.stat(dll_path)
-        ver = os.path.basename(os.path.dirname(dll_path))
-        return "%s|%d|%d" % (ver, st.st_size, int(st.st_mtime))
-    except OSError:
-        return dll_path
-
-
-# gate 扫描结果按 DLL 身份落盘。必须落盘而不是只留 lru_cache：本库的典型用法
-# 是一个脚本一个新 Python 进程，进程内缓存在这种用法下等于没有——每次启动都
-# 重扫一遍 198MB 的 Weixin.dll（实测 8 秒，慢机上更像卡死）。
-GATE_CACHE_FILE = os.path.join(os.path.expanduser('~'), '.wechatauto',
-                               'gate_cache.json')
-_GATE_CACHE: Optional[Dict[str, dict]] = None
-
-
-def _gate_cache() -> Dict[str, dict]:
-    """读落盘的 gate 缓存（损坏/不存在都按空表处理，不抛）。"""
-    global _GATE_CACHE
-    if _GATE_CACHE is None:
-        data: Dict[str, dict] = {}
-        try:
-            with open(GATE_CACHE_FILE, encoding='utf-8') as f:
-                raw = json.load(f)
-            if isinstance(raw, dict):
-                data = {k: v for k, v in raw.items() if isinstance(v, dict)}
-        except (OSError, ValueError):
-            pass
-        _GATE_CACHE = data
-    return _GATE_CACHE
-
-
-def _gate_cache_put(identity: str, **fields) -> None:
-    """合并写回一条 gate 缓存。写失败只留 debug：缓存丢了不过是重扫一次。"""
-    entry = _gate_cache().setdefault(identity, {})
-    entry.update(fields)
-    try:
-        os.makedirs(os.path.dirname(GATE_CACHE_FILE), exist_ok=True)
-        tmp = GATE_CACHE_FILE + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(_gate_cache(), f, ensure_ascii=False, sort_keys=True)
-        os.replace(tmp, GATE_CACHE_FILE)
-    except OSError as e:
-        wxlog.debug(f'gate 缓存写盘失败（不影响功能）：{e}')
-
-
-IMAGE_SCN_MEM_EXECUTE = 0x20000000
-IMAGE_SCN_MEM_WRITE = 0x80000000
-PROCESS_VM_OPERATION = 0x0008
-PROCESS_VM_READ = 0x0010
-PROCESS_VM_WRITE = 0x0020
-PROCESS_QUERY_INFORMATION = 0x0400
-TH32CS_SNAPMODULE = 0x00000008
-TH32CS_SNAPMODULE32 = 0x00000010
-INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-MAX_MODULE_NAME32 = 255
-MAX_PATH = 260
-
-
-class MODULEENTRY32W(ctypes.Structure):
-    _fields_ = [
-        ("dwSize", ctypes.c_ulong),
-        ("th32ModuleID", ctypes.c_ulong),
-        ("th32ProcessID", ctypes.c_ulong),
-        ("GlblcntUsage", ctypes.c_ulong),
-        ("ProccntUsage", ctypes.c_ulong),
-        ("modBaseAddr", ctypes.POINTER(ctypes.c_ubyte)),
-        ("modBaseSize", ctypes.c_ulong),
-        ("hModule", ctypes.c_void_p),
-        ("szModule", ctypes.c_wchar * (MAX_MODULE_NAME32 + 1)),
-        ("szExePath", ctypes.c_wchar * MAX_PATH),
-    ]
-
 
 # ---------------------------------------------------------------------------
 # 异常
@@ -307,10 +250,16 @@ class WeChatUIA:
         uia.ensure_window()
         uia.open_chat('文件传输助手')
         uia.send_text('你好')
+
+    多开时可传 hwnd=目标主窗口句柄；查找和恢复只限该窗口及原进程，
+    目标失效时返回失败。省略 hwnd 保留自动发现行为。
     """
 
-    def __init__(self, timeout: float = 15.0, search_timeout: float = 2.0):
+    def __init__(self, timeout: float = 15.0, search_timeout: float = 2.0,
+                 hwnd: Optional[int] = None):
         self.timeout = timeout
+        self.hwnd = hwnd
+        self._bound_pid = self._pid_from_hwnd(hwnd) if hwnd is not None else None
         self._win = None
         # 线程安全：WeChatBot 等宿主可能在后台线程实例化本驱动，COM 未初始化
         # 时 uiautomation 会报「尚未调用 CoInitialize / 无法加载
@@ -396,398 +345,6 @@ class WeChatUIA:
         except Exception:
             wxlog.warning("拉起微信失败")
 
-    # ------------------------------------------------------------------ 热激活
-    @staticmethod
-    def _set_screen_reader_flag(enable: bool) -> None:
-        try:
-            ctypes.windll.user32.SystemParametersInfoW(
-                SPI_SETSCREENREADER, 1 if enable else 0, 0, SPIF_SENDCHANGE)
-        except Exception:
-            pass
-
-    @staticmethod
-    def _pid_from_hwnd(hwnd: int) -> Optional[int]:
-        if _HAS_WIN32:
-            try:
-                return win32process.GetWindowThreadProcessId(hwnd)[1]
-            except Exception:
-                return None
-        pid = wintypes.DWORD()
-        try:
-            ctypes.windll.user32.GetWindowThreadProcessId(
-                wintypes.HWND(hwnd), ctypes.byref(pid))
-            return int(pid.value) or None
-        except Exception:
-            return None
-
-    @staticmethod
-    def _process_modules(pid: int):
-        kernel32 = ctypes.windll.kernel32
-        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        kernel32.Module32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
-        kernel32.Module32FirstW.restype = wintypes.BOOL
-        kernel32.Module32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
-        kernel32.Module32NextW.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-        snapshot = kernel32.CreateToolhelp32Snapshot(
-            TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
-        if snapshot == INVALID_HANDLE_VALUE:
-            return
-        try:
-            entry = MODULEENTRY32W()
-            entry.dwSize = ctypes.sizeof(entry)
-            if not kernel32.Module32FirstW(snapshot, ctypes.byref(entry)):
-                return
-            while True:
-                base = ctypes.cast(entry.modBaseAddr, ctypes.c_void_p).value or 0
-                yield base, int(entry.modBaseSize), entry.szModule, entry.szExePath
-                if not kernel32.Module32NextW(snapshot, ctypes.byref(entry)):
-                    break
-        finally:
-            kernel32.CloseHandle(snapshot)
-
-    @classmethod
-    def _weixin_dll_module(cls, pid: int):
-        for base, size, name, path in cls._process_modules(pid) or ():
-            if name.lower() == "weixin.dll":
-                return base, size, path
-        return None
-
-    @staticmethod
-    def _pe_sections(data: bytes):
-        try:
-            pe_off = struct.unpack_from("<I", data, 0x3C)[0]
-            if data[pe_off:pe_off + 4] != b"PE\0\0":
-                return []
-            coff = pe_off + 4
-            count = struct.unpack_from("<H", data, coff + 2)[0]
-            opt_size = struct.unpack_from("<H", data, coff + 16)[0]
-            sec_off = coff + 20 + opt_size
-            sections = []
-            for i in range(count):
-                off = sec_off + i * 40
-                name = data[off:off + 8].split(b"\0", 1)[0].decode("ascii", "ignore")
-                virtual_size, virtual_address, raw_size, raw_ptr = struct.unpack_from(
-                    "<IIII", data, off + 8)
-                characteristics = struct.unpack_from("<I", data, off + 36)[0]
-                sections.append({
-                    "name": name,
-                    "rva": virtual_address,
-                    "vsize": virtual_size,
-                    "raw_size": raw_size,
-                    "raw_ptr": raw_ptr,
-                    "chars": characteristics,
-                })
-            return sections
-        except Exception:
-            return []
-
-    @staticmethod
-    def _section_for_rva(sections, rva: int):
-        for sec in sections:
-            size = max(sec["vsize"], sec["raw_size"])
-            if sec["rva"] <= rva < sec["rva"] + size:
-                return sec
-        return None
-
-    @staticmethod
-    def _offset_to_rva(sections, offset: int) -> Optional[int]:
-        for sec in sections:
-            if sec["raw_ptr"] <= offset < sec["raw_ptr"] + sec["raw_size"]:
-                return sec["rva"] + offset - sec["raw_ptr"]
-        return None
-
-    @staticmethod
-    def _rip_xrefs_to_rva(data: bytes, sections, target_rva: int) -> List[int]:
-        """可执行段里以 RIP 相对寻址引用 ``target_rva`` 的 LEA 指令 RVA。
-
-        匹配的是 ``[REX] 8D <modrm>``，modrm 满足 ``(b & 0xC7) == 0x05``
-        （mod=00、r/m=101 → RIP 相对），disp32 紧跟其后。
-
-        用 numpy 向量化而不是逐字节 Python 循环：Weixin.dll 有 198MB，老实现
-        扫一次 8 秒，在用户端看起来就是卡死（真有人在这一步按了停止）。两种
-        形态的判定式化简后是同一个 ``file_off + disp == 常数``，因为带 REX 时
-        指令起点前移一字节、长度却多一字节。
-        """
-        try:
-            import numpy as np
-        except ImportError:
-            # numpy 随 opencv-python 一起来，正常装包不会走到这里；真缺了也
-            # 只是退回慢二十多倍的老实现，不能让 UIA 整条路因此消失。
-            return WeChatUIA._rip_xrefs_to_rva_ref(data, sections, target_rva)
-
-        a = np.frombuffer(data, dtype=np.uint8)
-        n = a.size
-        if n < 16:
-            return []
-        # 全局边界 p8d <= n-7：无 REX 形态最晚只能到 end-8，带 REX 的起点是
-        # p8d-1，最晚到 end-8 时 p8d == end-7；disp32 落在 p8d+2..p8d+5。
-        p8d = np.flatnonzero(a == 0x8D)
-        p8d = p8d[(p8d >= 1) & (p8d <= n - 7)]
-        if p8d.size == 0:
-            return []
-        modrm = np.zeros(256, dtype=bool)
-        modrm[[0x05, 0x0D, 0x15, 0x1D, 0x25, 0x2D, 0x35, 0x3D]] = True
-        p8d = p8d[modrm[a[p8d + 1]]]
-        if p8d.size == 0:
-            return []
-        rex = (a[p8d - 1] >= 0x40) & (a[p8d - 1] <= 0x4F)
-        b = a[p8d[:, None] + np.arange(2, 6)].astype(np.int64)
-        disp = b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16) | (b[:, 3] << 24)
-        disp -= (disp >= 0x80000000) << 32          # 无符号 32 位 → 有符号
-        total = p8d + disp
-
-        xrefs: List[int] = []
-        for sec in sections:
-            if not (sec["chars"] & IMAGE_SCN_MEM_EXECUTE):
-                continue
-            start = sec["raw_ptr"]
-            end = min(n, start + sec["raw_size"])
-            if end - start < 8:
-                continue
-            k = target_rva - sec["rva"] + start - 6
-            hit = total == k
-            plain = hit & (p8d >= start) & (p8d <= end - 8)
-            xrefs += (sec["rva"] + p8d[plain] - start).tolist()
-            with_rex = hit & rex & (p8d >= start + 1) & (p8d <= end - 7)
-            xrefs += (sec["rva"] + p8d[with_rex] - start - 1).tolist()
-        return xrefs
-
-    @staticmethod
-    def _rip_xrefs_to_rva_ref(data: bytes, sections, target_rva: int) -> List[int]:
-        """逐字节的慢实现（与 1.2.2.6 及更早版本同逻辑）：既是缺 numpy 时的
-        回退路径，也是自检里给向量化版对拍的参照。"""
-        xrefs: List[int] = []
-        for sec in sections:
-            if not (sec["chars"] & IMAGE_SCN_MEM_EXECUTE):
-                continue
-            start = sec["raw_ptr"]
-            end = min(len(data), start + sec["raw_size"])
-            raw = data[start:end]
-            for i in range(0, max(0, len(raw) - 7)):
-                if 0x40 <= raw[i] <= 0x4F and raw[i + 1] == 0x8D and (raw[i + 2] & 0xC7) == 0x05:
-                    disp = struct.unpack_from("<i", raw, i + 3)[0]
-                    insn_rva = sec["rva"] + i
-                    if insn_rva + 7 + disp == target_rva:
-                        xrefs.append(insn_rva)
-                if raw[i] == 0x8D and (raw[i + 1] & 0xC7) == 0x05:
-                    disp = struct.unpack_from("<i", raw, i + 2)[0]
-                    insn_rva = sec["rva"] + i
-                    if insn_rva + 6 + disp == target_rva:
-                        xrefs.append(insn_rva)
-        return xrefs
-
-    @staticmethod
-    @lru_cache(maxsize=8)
-    def _scan_qaccessible_candidates(dll_path: str) -> Tuple[int, ...]:
-        """按可信度返回全部 gate RVA 候选（越靠前越可能是真 gate）。
-
-        单一候选在版本升级后会漂移，因此返回候选序列：调用方逐个热写并用
-        「mmui 树是否真的物化」判定，成功者记入 _VERIFIED_GATE_RVA。
-
-        结果按 DLL 身份落盘（含「扫过了，没有候选」这个负结果——不支持的版本
-        每次都重扫最浪费）。读不到文件/不是 PE 都返回空序列而不是 None：调用
-        方是直接迭代的。
-        """
-        identity = _dll_identity(dll_path)
-        cached = _gate_cache().get(identity, {}).get("candidates")
-        if isinstance(cached, list):
-            return tuple(int(c) for c in cached)
-
-        try:
-            with open(dll_path, "rb") as f:
-                data = f.read()
-        except OSError:
-            return ()
-
-        sections = WeChatUIA._pe_sections(data)
-        if not sections:
-            return ()
-
-        core_off = data.find(QACCESSIBLE_CORE_STRING)
-        core_rva = WeChatUIA._offset_to_rva(sections, core_off) if core_off >= 0 else None
-        core_xrefs = (WeChatUIA._rip_xrefs_to_rva(data, sections, core_rva)
-                      if core_rva is not None else [])
-
-        candidates: List[Tuple[int, int]] = []
-        for match in QACCESSIBLE_GATE_PATTERN.finditer(data):
-            match_rva = WeChatUIA._offset_to_rva(sections, match.start())
-            disp_rva = WeChatUIA._offset_to_rva(sections, match.start("disp"))
-            if match_rva is None or disp_rva is None:
-                continue
-            match_sec = WeChatUIA._section_for_rva(sections, match_rva)
-            if not match_sec or not (match_sec["chars"] & IMAGE_SCN_MEM_EXECUTE):
-                continue
-
-            cmp_rva = disp_rva - 2              # 80 3d <disp32> 00
-            disp = struct.unpack("<i", match.group("disp"))[0]
-            target_rva = cmp_rva + 7 + disp
-            target_sec = WeChatUIA._section_for_rva(sections, target_rva)
-            if not target_sec or not (target_sec["chars"] & IMAGE_SCN_MEM_WRITE):
-                continue
-
-            if core_xrefs:
-                distance = min(abs(match_rva - xref) for xref in core_xrefs)
-            else:
-                distance = 0x7FFFFFFF
-            candidates.append((distance, target_rva))
-
-        if not candidates:
-            _gate_cache_put(identity, candidates=[])
-            return ()
-        candidates.sort(key=lambda item: item[0])
-        # 优先取与 qt.accessibility.core 同一代码岛（≤0x20000）的候选；
-        # 一个都没有时退化为全部候选，交给热写校验兜底
-        near = [rva for dist, rva in candidates if dist <= 0x20000]
-        ordered = near or [rva for _dist, rva in candidates]
-        result = tuple(dict.fromkeys(ordered))
-        _gate_cache_put(identity, candidates=list(result))
-        return result
-
-    @staticmethod
-    def _scan_qaccessible_active_rva(dll_path: str) -> Optional[int]:
-        """兼容旧接口：返回最优候选（不含校验）。"""
-        cands = WeChatUIA._scan_qaccessible_candidates(dll_path)
-        return cands[0] if cands else None
-
-    @staticmethod
-    def _qaccessible_candidate_rvas(dll_path: str) -> List[int]:
-        """gate RVA 候选序列：已验证缓存 > 特征扫描 > 版本兜底表。"""
-        out: List[int] = []
-        identity = _dll_identity(dll_path)
-        verified = _VERIFIED_GATE_RVA.get(identity)
-        if verified is None:
-            disk = _gate_cache().get(identity, {}).get("verified")
-            if isinstance(disk, int):
-                _VERIFIED_GATE_RVA[identity] = verified = disk
-        if verified is not None:
-            out.append(int(verified))
-        for rva in WeChatUIA._scan_qaccessible_candidates(dll_path):
-            if int(rva) not in out:
-                out.append(int(rva))
-        version = os.path.basename(os.path.dirname(dll_path))
-        fallback = QACCESSIBLE_ACTIVE_RVA_BY_VERSION.get(version)
-        if fallback is not None and int(fallback) not in out:
-            out.append(int(fallback))
-        return out
-
-    @staticmethod
-    def _qaccessible_active_rva(dll_path: str) -> Optional[int]:
-        cands = WeChatUIA._qaccessible_candidate_rvas(dll_path)
-        return cands[0] if cands else None
-
-    @staticmethod
-    def _read_process_byte(handle, address: int) -> Optional[int]:
-        ctypes.windll.kernel32.ReadProcessMemory.argtypes = [
-            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
-        ctypes.windll.kernel32.ReadProcessMemory.restype = wintypes.BOOL
-        buf = (ctypes.c_ubyte * 1)()
-        read = ctypes.c_size_t(0)
-        ok = ctypes.windll.kernel32.ReadProcessMemory(
-            handle, ctypes.c_void_p(address), buf, 1, ctypes.byref(read))
-        return int(buf[0]) if ok and read.value == 1 else None
-
-    @staticmethod
-    def _write_process_byte(handle, address: int, value: int) -> bool:
-        ctypes.windll.kernel32.WriteProcessMemory.argtypes = [
-            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
-        ctypes.windll.kernel32.WriteProcessMemory.restype = wintypes.BOOL
-        buf = (ctypes.c_ubyte * 1)(value & 0xFF)
-        written = ctypes.c_size_t(0)
-        ok = ctypes.windll.kernel32.WriteProcessMemory(
-            handle, ctypes.c_void_p(address), buf, 1, ctypes.byref(written))
-        return bool(ok and written.value == 1)
-
-    @staticmethod
-    def _mmui_present(hwnd: int, timeout: float = 1.0) -> bool:
-        """校验窗口是否已物化出 mmui 控件（仍是 Qt 空壳时为 False）。"""
-        deadline = time.time() + max(0.1, timeout)
-        while True:
-            try:
-                c = auto.ControlFromHandle(hwnd)
-            except Exception:
-                c = None
-            if c is not None:
-                if (c.ClassName or "").startswith("mmui::"):
-                    return True
-                try:
-                    kids = c.GetChildren()
-                except Exception:
-                    kids = []
-                for k in kids:
-                    if (k.ClassName or "").startswith("mmui::"):
-                        return True
-            if time.time() >= deadline:
-                return False
-            time.sleep(0.2)
-
-    def _hot_activate_accessibility(self, hwnd: int, verify: bool = True,
-                                    max_candidates: int = 4) -> bool:
-        """运行中热激活 Qt accessibility gate，不重启微信进程。
-
-        verify=True（默认）时对每个候选 RVA 写入后用「mmui 控件是否真的出现」
-        校验：版本升级后 gate RVA 会漂移，校验失败即回滚该字节并尝试下一个
-        候选；成功则按 DLL 身份记入 _VERIFIED_GATE_RVA（下次优先使用）。
-        """
-        pid = self._pid_from_hwnd(hwnd)
-        if not pid:
-            return False
-        mod = self._weixin_dll_module(pid)
-        if not mod:
-            wxlog.warning("热激活 UIA 失败：PID %s 未找到 Weixin.dll。", pid)
-            return False
-        base, _size, dll_path = mod
-        candidates = self._qaccessible_candidate_rvas(dll_path)[:max_candidates]
-        if not candidates:
-            wxlog.warning("热激活 UIA 失败：不支持的 Weixin.dll 版本路径 %s。", dll_path)
-            return False
-
-        access = (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ |
-                  PROCESS_VM_WRITE | PROCESS_VM_OPERATION)
-        kernel32 = ctypes.windll.kernel32
-        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-        handle = kernel32.OpenProcess(access, False, pid)
-        if not handle:
-            wxlog.warning("热激活 UIA 失败：无法打开 Weixin.exe PID %s。", pid)
-            return False
-        try:
-            for rva in candidates:
-                address = int(base) + int(rva)
-                current = self._read_process_byte(handle, address)
-                if current is None:
-                    continue
-                wrote = False
-                original = current
-                if current != 1:
-                    if not self._write_process_byte(handle, address, 1):
-                        continue
-                    wrote = True
-                    wxlog.info("热激活 UIA：PID=%s Weixin.dll+0x%x: %s -> 1",
-                               pid, rva, current)
-                if not verify:
-                    return True
-                if self._mmui_present(hwnd):
-                    identity = _dll_identity(dll_path)
-                    _VERIFIED_GATE_RVA[identity] = int(rva)
-                    _gate_cache_put(identity, verified=int(rva))
-                    wxlog.info("UIA 树已物化，已记录 gate RVA：Weixin.dll+0x%x", rva)
-                    return True
-                # 候选不对：恢复原值，继续试下一个
-                if wrote:
-                    self._write_process_byte(handle, address, original)
-            wxlog.warning("热激活 UIA 失败：%d 个候选均未使 mmui 树物化（%s）。",
-                          len(candidates), os.path.basename(dll_path))
-            return False
-        finally:
-            kernel32.CloseHandle(handle)
-
     def _wake_accessibility(self) -> bool:
         """确保 mmui 树物化：设系统读屏标志 + 逐窗口热写并校验（含候选重试）。
 
@@ -796,17 +353,63 @@ class WeChatUIA:
         ``ensure_window``，把 ``quick_send`` 整个打断（用户实测崩在 198MB DLL 的
         扫描循环里）。KeyboardInterrupt 属于 BaseException，不在此列，照常中断。
         """
-        self._set_screen_reader_flag(True)
+        if not _acc.hot_activate_enabled():
+            return False
         ok = False
-        for hwnd in self._wechat_hwnds():
+        candidates = self._candidate_hwnds()
+        if not candidates and getattr(self, 'hwnd', None) is not None:
+            return False
+        for hwnd in candidates:
             try:
                 ok = self._hot_activate_accessibility(hwnd) or ok
             except Exception as e:
                 wxlog.warning("热激活 UIA 异常，本轮跳过（改用 OCR/坐标定位）：%s", e)
+        if not ok:
+            # 字节那条路走不通（不认识的结构/扫描失败）才动系统标志：真机对照过，
+            # 树只跟 gate 字节走，读屏标志是全系统级开关，别在常规路径上顺手开。
+            self._set_screen_reader_flag(True)
         if ok:
             self._win = None
             time.sleep(0.2)
         return ok
+
+    # ------------------------------------------------------------------ 热激活
+    # gate 本体挪到了 wechatauto.accessibility（扫 RVA / 写进程内存 / 校验），
+    # 这里只留同名转发：调用方和离线自检一个字都不用改，而且 _wake_accessibility
+    # 依旧走 self.，所以「worker 被换掉时它要能看见」那条判据仍然成立。
+    _set_screen_reader_flag = staticmethod(_acc.AccessibilityGate._set_screen_reader_flag)
+    _pid_from_hwnd = staticmethod(_acc.AccessibilityGate._pid_from_hwnd)
+    _process_modules = staticmethod(_acc.AccessibilityGate._process_modules)
+    _weixin_dll_module = classmethod(
+        lambda cls, pid: _acc.AccessibilityGate._weixin_dll_module(pid))
+    _mmui_present = staticmethod(_acc.AccessibilityGate._mmui_present)
+    # 离线自检直接拿这几个当被测函数（PE 扫描的等价性/容错），保留同名入口
+    _pe_sections = staticmethod(_acc.AccessibilityGate._pe_sections)
+    _section_for_rva = staticmethod(_acc.AccessibilityGate._section_for_rva)
+    _offset_to_rva = staticmethod(_acc.AccessibilityGate._offset_to_rva)
+    _rip_xrefs_to_rva = staticmethod(_acc.AccessibilityGate._rip_xrefs_to_rva)
+    _rip_xrefs_to_rva_ref = staticmethod(_acc.AccessibilityGate._rip_xrefs_to_rva_ref)
+    _scan_qaccessible_candidates = staticmethod(
+        _acc.AccessibilityGate._scan_qaccessible_candidates)
+    _scan_qaccessible_active_rva = staticmethod(
+        _acc.AccessibilityGate._scan_qaccessible_active_rva)
+    _qaccessible_candidate_rvas = staticmethod(
+        _acc.AccessibilityGate._qaccessible_candidate_rvas)
+    _qaccessible_active_rva = staticmethod(_acc.AccessibilityGate._qaccessible_active_rva)
+    _read_process_byte = staticmethod(_acc.AccessibilityGate._read_process_byte)
+    _write_process_byte = staticmethod(_acc.AccessibilityGate._write_process_byte)
+
+    def _hot_activate_accessibility(self, hwnd: int, verify: bool = True,
+                                    max_candidates: int = 4) -> bool:
+        return _acc.AccessibilityGate._hot_activate_accessibility(
+            hwnd, verify=verify, max_candidates=max_candidates)
+
+    @staticmethod
+    def gate_block_hint(diag: dict, bits: Optional[int] = None) -> str:
+        return _acc.gate_block_hint(diag, bits)
+
+    def _warn_gate_blocked(self, diag: dict) -> None:
+        _acc.warn_gate_blocked(diag)
 
     # ------------------------------------------------------------------ 窗口定位
     def _wechat_hwnds(self, diag: Optional[dict] = None):
@@ -850,55 +453,50 @@ class WeChatUIA:
         res.sort(reverse=True)
         return [h for _, h in res]
 
-    @staticmethod
-    def gate_block_hint(diag: dict, bits: Optional[int] = None) -> str:
-        """把「扫不到可用窗口」翻译成一句能定位的话（纯函数，便于离线自检）。"""
-        if bits is None:
-            bits = ctypes.sizeof(ctypes.c_void_p) * 8
-        matched = (diag or {}).get('matched', 0)
-        kept = (diag or {}).get('kept', 0)
-        if (diag or {}).get('win32', True) is False:
-            return ("pywin32 不可用，UIA 驱动整条路都用不了（安装：pip install pywin32）")
-        if matched == 0:
-            return ("没扫到可见的微信主窗口：微信未启动/未登录/最小化到托盘，"
-                    "或窗口标题不再包含「微信/Weixin」。UIA 这条路不会自己出现控件树。")
-        if kept == 0:
-            return ("扫到 %d 个微信窗口，但每个都定位不到 Weixin.dll 模块，热激活无从下手。"
-                    "当前解释器是 %d 位。%s"
-                    % (matched, bits,
-                       ("32 位 Python 无法枚举 64 位进程的模块（ERROR_PARTIAL_COPY），"
-                        "请改用 64 位 Python。" if bits == 32 else
-                        "64 位下还拿不到模块，通常是权限/完整性级别不一致"
-                        "（别用「以管理员身份运行」，让脚本与微信同级）"
-                        "或安全软件拦了模块枚举/进程读取——把 python 加入白名单再试。")))
-        return ""
-
-    def _warn_gate_blocked(self, diag: dict) -> None:
-        """同一种原因一个进程只说一次：长驻进程每次轮询都扫，刷屏比不说更糟。"""
-        hint = self.gate_block_hint(diag)
-        if not hint:
-            return
-        key = hint.split('。')[0][:40]
-        if key in _GATE_BLOCK_WARNED:
-            return
-        _GATE_BLOCK_WARNED.add(key)
-        wxlog.warning("控件树拿不到（本轮不会热激活 gate）：%s", hint)
-
     def _anchor(self, hwnd):
         try:
             return auto.ControlFromHandle(hwnd)
         except Exception:
             return None
 
+    def _candidate_hwnds(self, diag=None):
+        """显式绑定后不再全局择窗；关闭或句柄被另一进程复用时失败。"""
+        hwnd = getattr(self, 'hwnd', None)
+        if hwnd is None:
+            return self._wechat_hwnds(diag) if diag is not None else self._wechat_hwnds()
+        try:
+            if (win32gui.IsWindow(hwnd) and self._bound_pid
+                    and self._pid_from_hwnd(hwnd) == self._bound_pid):
+                return [hwnd]
+        except Exception as exc:
+            wxlog.debug('绑定的微信窗口不可用：%s', exc)
+        return []
+
     def _find_main(self):
-        for h in self._wechat_hwnds():
+        # 自动发现仍只选主窗；独立窗必须由调用方显式指定 HWND。
+        classes = MAIN_CLASSES
+        if getattr(self, 'hwnd', None) is not None:
+            classes += CHAT_WINDOW_CLASSES + HISTORY_WINDOW_CLASSES
+        for h in self._candidate_hwnds():
             c = self._anchor(h)
-            if c is not None and (c.ClassName or "") in MAIN_CLASSES:
+            if c is not None and (c.ClassName or "") in classes:
+                if getattr(self, 'hwnd', None) is not None and int(c.NativeWindowHandle) != h:
+                    continue
                 return c
         return None
 
+    def window_kind(self) -> str:
+        """返回绑定窗口类型：main / chat / history / unknown；不切换窗口。"""
+        win = self._find_main()
+        if win is not None:
+            for kind, classes in (('main', MAIN_CLASSES), ('chat', CHAT_WINDOW_CLASSES),
+                                  ('history', HISTORY_WINDOW_CLASSES)):
+                if win.ClassName in classes:
+                    return kind
+        return 'unknown'
+
     def _login_window(self):
-        for h in self._wechat_hwnds():
+        for h in self._candidate_hwnds():
             c = self._anchor(h)
             if c is not None and (c.ClassName or "") in LOGIN_CLASSES:
                 return c
@@ -969,13 +567,14 @@ class WeChatUIA:
                 self._activate(w)
                 return w
             if (allow_accessibility_wake and self._login_window() is None
-                    and self._wechat_hwnds() and time.time() - last_wake > 5):
+                    and self._candidate_hwnds() and time.time() - last_wake > 5):
                 # 周期性复写 gate：微信重启/重建窗口后该字节会归零，
                 # 需补写以免子控件「昨天能扫今天扫不到」（内部含校验与候选重试）
                 self._wake_accessibility()
                 last_wake = time.time()
                 continue
-            if self._login_window() is None and time.time() - last_pull > 6:
+            if (getattr(self, 'hwnd', None) is None and self._login_window() is None
+                    and time.time() - last_pull > 6):
                 self.wake()
                 last_pull = time.time()
             time.sleep(0.8)
@@ -988,12 +587,12 @@ class WeChatUIA:
     def describe_layout(self) -> dict:
         """诊断自检：报告当前微信布局与关键锚点解析情况（新旧版兼容排查）。
 
-        返回 dict：main_class / title / layout(merged|legacy|chat) /
+        返回 dict：main_class / title / layout(merged|legacy|chat|standalone-chat|history) /
         anchors{main_window,search_box,session_list,chat_input,main_tabbar,sns_list}。
-        某个锚点为 None 即表示它在新版里失配——据此定位要适配的控件。
+        锚点为 None 表示当前窗口没有该控件，需结合布局判断是否失配。
         """
         rep = {"main_class": None, "title": None, "layout": "unknown",
-               "anchors": {}, "wechat_hwnds": self._wechat_hwnds()}
+               "anchors": {}, "wechat_hwnds": self._candidate_hwnds()}
         w = self._find_main()
         if w is None:
             rep["layout"] = "not-materialized-or-not-running"
@@ -1008,7 +607,9 @@ class WeChatUIA:
                           max_depth=30)
         legacy = _find_by(w, lambda c: (c.ClassName or "") == "mmui::SNSWindow",
                           max_depth=10)
-        rep["layout"] = ("merged" if merged is not None
+        rep["layout"] = ("standalone-chat" if w.ClassName in CHAT_WINDOW_CLASSES
+                         else "history" if w.ClassName in HISTORY_WINDOW_CLASSES
+                         else "merged" if merged is not None
                          else "legacy" if legacy is not None else "chat")
 
         def _desc(el):
@@ -1043,8 +644,10 @@ class WeChatUIA:
         """
         if not force and self._find_main() is not None:
             return True
+        if not _acc.hot_activate_enabled():
+            return False
         scan = {}
-        if not self._wechat_hwnds(scan):
+        if not self._candidate_hwnds(scan):
             self._warn_gate_blocked(scan)
             return False
         deadline = time.time() + max(1.0, timeout)
@@ -1057,7 +660,7 @@ class WeChatUIA:
             time.sleep(0.5)
 
     def ensure_window(self, wake: bool = True, timeout: Optional[float] = None) -> bool:
-        """确保可访问的主窗口存在并置前，返回是否成功。
+        """确保可访问的绑定窗口存在并置前，返回是否成功。
 
         优先 ControlFromHandle 按句柄锚定拿 mmui 树；若树未物化（只剩 Qt
         外壳）则对当前 Weixin 进程热激活，不重启微信。任一环节失败返回
@@ -1069,15 +672,21 @@ class WeChatUIA:
             self._win = w
             self._activate(w)
             return True
+        self._win = None
         if not wake:
+            return False
+        # 关掉热激活后不会再有树物化，别白等 _wait_main 的十几秒，直接让调用方降级
+        if not _acc.hot_activate_enabled():
             return False
         try:
             if self._login_window() is not None:
                 self._auto_login()
-            elif self._wechat_hwnds():
+            elif self._candidate_hwnds():
                 # 窗口在但树可能是 Qt 空壳：热写 gate 并校验（候选自动重试）
                 self.ensure_materialized(timeout=min(6.0, max(2.0, timeout / 2)))
             else:
+                if getattr(self, 'hwnd', None) is not None:
+                    return False
                 # 走到这里说明连可用窗口都没扫到：以前是静默改走「读屏标志 + wake」，
                 # 用户只看到「没树」，看不出是没登录还是位数不对。
                 scan = {}
@@ -1165,6 +774,16 @@ class WeChatUIA:
         except Exception:
             pass
 
+    def _double_click(self) -> None:
+        """按当前节奏对 100 ms 基准间隔取一次倍率，包含首次按住的时间。"""
+        interval = 0.1 * rhythm.spread(*rhythm.profile().nap)
+        second_down = time.perf_counter() + interval
+        self._left_click()
+        remaining = second_down - time.perf_counter()
+        if remaining > 0:
+            time.sleep(remaining)
+        self._left_click()
+
     @staticmethod
     def _right_click() -> None:
         try:
@@ -1231,13 +850,15 @@ class WeChatUIA:
         if saved:
             time.sleep(0.05)
 
-    def _click_at(self, x: int, y: int, right: bool = False) -> None:
+    def _click_at(self, x: int, y: int, right: bool = False, *, double: bool = False) -> None:
         self._set_cursor(x, y)
         rhythm.nap(0.12)
         saved = self._clear_transparent(x, y)
         try:
             if right:
                 self._right_click()
+            elif double:
+                self._double_click()
             else:
                 self._left_click()
         finally:
@@ -1260,6 +881,36 @@ class WeChatUIA:
         self._click_at(x, y, right=right)
         return True
 
+    def _raw_click_ctrl(self, ctrl) -> bool:
+        """不做「摘 WS_EX_TRANSPARENT」那一步的兜底点击，但**仍走拟人落点与轨迹**。
+
+        2026-10-23 实测（主窗最大化、停在朋友圈页）：``_click_ctrl`` 那条
+        「临时摘掉 WS_EX_TRANSPARENT」的流程在这个布局下会把点击吃掉，连点
+        4 次导航栏都不切页；裸 ``mouse_event`` 一次就切回去了。这里只省掉
+        摘透明层，落点仍用 :func:`rhythm.point`（控件内随机点）、光标仍用
+        :func:`rhythm.move_to` 走过去、等待仍用 :func:`rhythm.nap`。
+        只在常规路径全部失败后调用，不改变日常点击策略。
+        """
+        try:
+            r = ctrl.BoundingRectangle
+        except Exception:
+            return False
+        if not r or r.width() <= 0 or r.height() <= 0:
+            return False
+        x, y = rhythm.point((r.left, r.top, r.right, r.bottom))
+        try:
+            self._force_foreground(self._win.NativeWindowHandle)
+            u = ctypes.windll.user32
+            rhythm.move_to(u, int(x), int(y))
+            rhythm.nap(0.12)
+            u.mouse_event(0x0002, 0, 0, 0, 0)
+            rhythm.nap(0.06)
+            u.mouse_event(0x0004, 0, 0, 0, 0)
+            rhythm.nap(0.2)
+            return True
+        except Exception:
+            return False
+
     def _wheel_at(self, x: int, y: int, delta: int) -> None:
         self._set_cursor(x, y)
         rhythm.nap(0.1)
@@ -1277,18 +928,72 @@ class WeChatUIA:
                         and "Button" in c.ControlTypeName, max_depth=40)
 
     def _search_box_present(self, win):
-        """搜索框已经展开时的定位（4.1.13 及以前它常驻）。"""
-        # 1) 已知锚点（类名+名称 / 名称 / 类名），遍历候选类名
-        for cls in SEARCH_EDIT_CLASSES:
-            for kw in (dict(ClassName=cls, Name=SEARCH_EDIT_NAME),
-                       dict(Name=SEARCH_EDIT_NAME),
-                       dict(ClassName=cls)):
-                e = win.EditControl(**kw)
-                if e.Exists(1.0, 0.2):
-                    return e
+        """搜索框已经展开时的定位（4.1.13 及以前它常驻）。
+
+        4.1.15 的树里可能同时有三颗 Name='搜索' 的 Edit：
+        左上会话搜索、聊天记录搜索、群成员面板搜索。**必须优先会话搜索框**，
+        否则 open_chat 的词会被打进聊天内搜索里（实测：群信息面板开着时必然踩），
+        然后搜不到任何会话。判据用祖先类名，不靠坐标/版本号。
+        """
+        cands = []
+        try:
+            for c, _d in auto.WalkControl(win, maxDepth=40):
+                try:
+                    if (c.ControlTypeName == "EditControl"
+                            and SEARCH_EDIT_NAME in (c.Name or "")):
+                        cands.append(c)
+                except Exception:
+                    continue
+        except Exception as e:
+            # 微信正在重绘/关窗时，遍历会撞上失效元素（COMError: 元素不可用）。
+            # 已经拿到的候选照常用，后面的 _find_by 兜底也会再试一次。
+            wxlog.debug("遍历搜索框时元素失效：%s", e)
+        if cands:
+            def rank(c):
+                try:
+                    left = c.BoundingRectangle.left
+                except Exception:
+                    left = 1 << 30
+                return (1 if self._in_chat_scope(c) else 0, left)
+            return min(cands, key=rank)
         # 2) 新旧版兜底：Name 含“搜索”的编辑框（忽略类名变化）
         return _find_by(win, lambda c: (c.ControlTypeName == "EditControl"
                                         and SEARCH_EDIT_NAME in (c.Name or "")))
+
+    @staticmethod
+    def _in_chat_scope(ctrl) -> bool:
+        """控件是否在右侧聊天区（聊天记录/群成员面板）里。"""
+        cur = ctrl
+        for _ in range(10):
+            try:
+                cur = cur.GetParentControl()
+            except Exception:
+                return False
+            if cur is None:
+                return False
+            try:
+                if (cur.ClassName or "") in SEARCH_EDIT_EXCLUDE_ANCESTORS:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _revive_tree(self, timeout: float = 5.0) -> bool:
+        """控件树被微信收回去时重新热激活，并把 self._win 重锚到可用的主窗。
+
+        实测：微信会在窗口激活/切页后把 Qt accessibility gate 复位（每次动作前
+        字节都还是 0），树立刻退化成空壳——搜索框、会话列表全都读不到。这不是
+        "界面上没有搜索框"，必须重新物化再判，否则每几步就误报一次失败。
+        """
+        try:
+            self.ensure_materialized(timeout=timeout)
+        except Exception as exc:
+            wxlog.debug("重新物化控件树失败：%s", exc)
+        win = self._find_main()
+        if win is None:
+            return False
+        self._win = win
+        return True
 
     def _search_box(self, win, expand: bool = False):
         """定位搜索输入框。
@@ -1301,6 +1006,15 @@ class WeChatUIA:
         if box is not None or not expand:
             return box
         btn = self._search_button(win)
+        if btn is None:
+            # 树退化（gate 被微信复位）时连搜索按钮都读不到：重新物化再来一次，
+            # 别直接返回"找不到搜索框"。
+            if self._revive_tree():
+                win = self._win
+                box = self._search_box_present(win)
+                if box is not None:
+                    return box
+                btn = self._search_button(win)
         if btn is None or not self._click_ctrl(btn):
             return None
         for _ in range(4):
@@ -1312,7 +1026,7 @@ class WeChatUIA:
 
     def _chat_input(self, win=None):
         win = win or self._win
-        if win is None:
+        if win is None or win.ClassName in HISTORY_WINDOW_CLASSES:
             return None
         # 1) 旧版：aid 短名精确匹配
         e = win.EditControl(AutomationId=CHAT_INPUT_AID)
@@ -1323,11 +1037,17 @@ class WeChatUIA:
                                                CHAT_INPUT_AIDS))
         if hit is not None:
             return hit
+        # 独立窗只认发送控件的明确锚点，不把其他编辑框当作聊天输入框。
+        if win.ClassName in CHAT_WINDOW_CLASSES:
+            return None
         # 3) 结构兜底：聊天区里可编辑的 Edit（排除搜索框）
         return _find_by(win, lambda c: (c.ControlTypeName == "EditControl"
                                         and SEARCH_EDIT_NAME not in (c.Name or "")))
 
     def current_chat(self) -> Optional[str]:
+        if self._win is not None and self._win.ClassName in CHAT_WINDOW_CLASSES:
+            # 独立窗的输入控件 Name 只是「输入」，会话名称来自根窗口。
+            return self._win.Name or None
         e = self._chat_input()
         return (_clean_chat_name(e.Name) if e else None)
 
@@ -1349,25 +1069,103 @@ class WeChatUIA:
         except Exception:
             return None
 
-    def _find_search_list(self, timeout: float = 3.0):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            # 1) 旧版：aid 短名
-            lst = auto.ListControl(searchDepth=0xFFFFFFFF, AutomationId=SEARCH_LIST_AID)
-            if lst.Exists(0.2, 0.1):
+    def _search_popup_hwnds(self, hwnd: int, pid: int) -> List[int]:
+        """只接受绑定窗口所属、且仍由同一微信进程拥有的顶层弹窗。"""
+        if not _HAS_WIN32:
+            return []
+        targets = []
+
+        def collect(candidate, _):
+            if candidate == hwnd or not win32gui.IsWindowVisible(candidate):
+                return True
+            if self._pid_from_hwnd(candidate) != pid:
+                return True
+            owner = win32gui.GetWindow(candidate, win32con.GW_OWNER)
+            seen = set()
+            while owner and owner not in seen:
+                if owner == hwnd:
+                    targets.append(candidate)
+                    break
+                seen.add(owner)
+                owner = win32gui.GetWindow(owner, win32con.GW_OWNER)
+            return True
+
+        win32gui.EnumWindows(collect, None)
+        return targets
+
+    def _popover_search_list(self, root):
+        """在主窗子树里取搜索弹层的列表；弹层没出现或还没出条目时返回 None。
+
+        搜索弹层虽是顶层窗口（HWND 类名 mmui::SearchContentPopover），但按句柄
+        ControlFromHandle 拿到的是空壳，一个子控件都没有（微信 4.2.2.16 实测：
+        句柄侧恒为 Qt51514QWindowToolSaveBits）；挂主窗子树下的 WindowControl
+        才读得到 mmui::XTableView 子项。上游 ui/sessionbox.py 也是这么取的。
+        """
+        try:
+            popover = root.WindowControl(ClassName=SEARCH_POPOVER_CLASS)
+            if not popover.Exists(0.3):
+                return None
+            lst = popover.ListControl()
+            if lst.Exists(0.2):
                 return lst
-            # 2) 新版：aid 点分路径 → 从根节点按属性容错匹配
-            try:
-                root = auto.GetRootControl()
-            except Exception:
-                root = None
-            hit = _find_by(root, lambda c: (c.ControlTypeName == "ListControl"
-                                            and _aid_hit(getattr(c, "AutomationId", ""),
-                                                         SEARCH_LIST_AIDS)),
-                           max_depth=25)
+            return _find_by(popover, lambda c: c.ControlTypeName == 'ListControl',
+                            max_depth=6, deadline=time.monotonic() + 0.3)
+        except Exception as exc:
+            wxlog.debug('按主窗子树找搜索弹层失败：%s', exc)
+            return None
+
+    def _find_search_list(self, timeout: float = 3.0):
+        # 全桌面、近乎无限深度的 Exists 无法兑现超时，也会进入另一账号的异常树。
+        deadline = time.monotonic() + timeout
+        last_root_search = 0.0
+        while time.monotonic() < deadline:
+            root = self._find_main()
+            if root is None:
+                # 微信会在搜索弹层开关、窗口切换后把 accessibility gate 收回，树退化
+                # 成 Qt 空壳，_find_main 直接拿不到主窗。这里是"树暂时没了"，不是
+                # "搜索结果没了"——先重新物化再重试，别立刻返回失败。
+                try:
+                    if not self.ensure_window(
+                            timeout=min(3.0, max(1.0, deadline - time.monotonic()))):
+                        return None
+                except Exception as exc:
+                    wxlog.debug('搜索时重新物化控件树失败：%s', exc)
+                    return None
+                continue
+            hit = self._popover_search_list(root)
             if hit is not None:
                 return hit
-            time.sleep(0.2)
+            hwnd = int(root.NativeWindowHandle)
+            pid = self._pid_from_hwnd(hwnd)
+            if not pid or (self._bound_pid is not None and pid != self._bound_pid):
+                return None
+            for popup in self._search_popup_hwnds(hwnd, pid):
+                if self._pid_from_hwnd(popup) != pid:
+                    continue
+                try:
+                    control = auto.ControlFromHandle(popup)
+                    if control is not None and int(control.NativeWindowHandle) == popup:
+                        hit = _find_by(control, lambda c: (c.ControlTypeName == 'ListControl'
+                                       and _aid_hit(getattr(c, 'AutomationId', ''), SEARCH_LIST_AIDS)),
+                                       max_depth=25, deadline=deadline)
+                        if hit is not None:
+                            return hit
+                except Exception as exc:
+                    wxlog.debug('搜索弹窗已失效：%s', exc)
+            # 弹层挂不上树时的最后兜底：整棵主窗树里找 search_list（限预算，避免每轮都
+            # 深搜一遍主窗）。
+            now = time.monotonic()
+            if now - last_root_search >= 0.8:
+                last_root_search = now
+                hit = _find_by(root, lambda c: (c.ControlTypeName == 'ListControl'
+                                               and _aid_hit(getattr(c, 'AutomationId', ''),
+                                                            SEARCH_LIST_AIDS)),
+                               max_depth=25, deadline=min(deadline, now + 0.6))
+                if hit is not None:
+                    return hit
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.2, remaining))
         return None
 
     def _collect_results(self, keyword: str, settle: float = 1.5) -> List[dict]:
@@ -1475,6 +1273,8 @@ class WeChatUIA:
         """
         if self._win is None and not self.ensure_window():
             return False
+        if self._win.ClassName in CHAT_WINDOW_CLASSES + HISTORY_WINDOW_CLASSES:
+            return (not require_list and self._chat_input() is not None)
         bar = _find_by(self._win, lambda c: (c.ClassName or "") == MAIN_TAB_BAR_CLS,
                        max_depth=20)
         if bar is None:
@@ -1517,6 +1317,37 @@ class WeChatUIA:
                 return True
         # 点满还不算退出：窄窗口开着会话时搜索框不在树里，这一步不补点的话
         # open_chat 的搜索框查找会直接失败，报出来的就是「会话打不开」。
+        # 新布局（最大化 + 竖排导航）下常规点击会被渲染层吃掉，且切页后的
+        # 会话列表是懒渲染：点一次后要按 2.5s 轮询判据，仍不行再点一次
+        # （人手遇到没反应的 tab 也会再点一下）。
+        for attempt in (1, 2):
+            if not self._raw_click_ctrl(item):
+                break
+            deadline = time.time() + 2.5
+            while time.time() < deadline:
+                rhythm.nap(0.35)
+                if _ready():
+                    wxlog.info("常规点击切不回聊天页，按拟人落点直接点击 %d 次后成功",
+                               attempt)
+                    return True
+        # 树被微信收回时上面所有判据都会读成 False（点击其实可能已经生效）：
+        # 重新物化一次再判，别把"读不到"当成"点不动"。
+        if self._revive_tree():
+            if _ready():
+                wxlog.info("重新物化控件树后已回到聊天页")
+                return True
+            bar2 = _find_by(self._win, lambda c: (c.ClassName or "") == MAIN_TAB_BAR_CLS,
+                            max_depth=20)
+            item2 = None
+            if bar2 is not None:
+                item2 = _find_by(bar2, lambda c: ((c.ClassName or "") == TAB_ITEM_CLS
+                                                  and (c.Name or "").strip() == CHAT_TAB_NAME),
+                                 max_depth=6)
+            if item2 is not None and self._click_ctrl(item2):
+                rhythm.nap(settle)
+                if _ready():
+                    wxlog.info("重新物化控件树后再点一次导航栏，已回到聊天页")
+                    return True
         wxlog.warning("点了 %d 次导航栏「%s」，会话列表和搜索框还是不在树里——"
                       "主窗大概率还开着会话（窄窗口点一次退不出去），"
                       "后面按搜索框/会话列表走的动作会失败",
@@ -1525,13 +1356,24 @@ class WeChatUIA:
 
     def open_chat(self, keyword: str, index: Optional[int] = None,
                   section: Optional[str] = None, retries: int = 2) -> bool:
-        """搜索并打开联系人/群聊，成功后校验输入框 Name。返回是否成功。
+        """搜索并打开联系人/群聊；独立窗只接受当前会话。返回是否成功。
 
         传入 username/wxid 时自动映射为昵称/备注/微信号再搜索（微信搜索框
         不认 wxid）。搜索框残留会影响命中，每次打开前先清空重试。
         """
         if not self.ensure_window():
             return False
+        win = self._win
+        if win.ClassName in HISTORY_WINDOW_CLASSES:
+            return False
+        if win.ClassName in CHAT_WINDOW_CLASSES:
+            # 独立窗固定属于一个会话。原生 ID 来自该根节点，不跨账号查库映射。
+            aid = win.AutomationId or ''
+            username = aid[len('ChatSingleWindow'):] if aid.startswith('ChatSingleWindow') else ''
+            matched = bool(keyword and keyword in (self.current_chat(), username))
+            if not matched:
+                wxlog.warning('独立聊天窗口不支持切换到其他会话')
+            return matched
         # 搜索框只在聊天页渲染：主窗停在朋友圈页、或窄窗口里还开着会话时，搜索框
         # 根本不在树里。这里先把界面带回聊天页（必要时点两次退出会话）。
         if not self.back_to_chat_tab():
@@ -1540,6 +1382,7 @@ class WeChatUIA:
         win = self._win
         box = self._search_box(win, expand=True)
         if box is None:
+            wxlog.warning("找不到微信搜索框，无法搜索并打开会话：%s", keyword)
             return False
 
         keywords = self._resolve_search_keyword(keyword)
@@ -1548,9 +1391,16 @@ class WeChatUIA:
         for kw in keywords:
             got = False
             for attempt in range(max(1, retries)):
-                # 搜索框优先 SetValue：点击一旦没抢到焦点，Ctrl+V 就会把词打进
-                # 当时聚焦的别的控件里（实测落进过聊天输入框）。
-                if not self._set_text(box, kw):
+                # 只走"点击 + 剪贴板粘贴"：SetValue 在微信 4.2.x 的搜索框上经常
+                # 写进值却不触发搜索弹层（也不报错），结果层永远不出现，表现为
+                # 搜不到人。点击先抢到焦点，Ctrl+V 才会落到搜索框里。
+                self._paste_into(box, kw, clear=True)
+                # 回读校验：点击没抢到焦点时 Ctrl+V 会落进当时聚焦的别的控件（实测
+                # 落进过聊天输入框），这时搜索框仍是空的，重试一次再继续。
+                got = self._read_edit_value(box)
+                if got is not None and (got or "").strip() != kw.strip():
+                    wxlog.debug("搜索词未落进搜索框（读回=%r），重点一次再粘贴",
+                                (got or "")[:40])
                     self._paste_into(box, kw, clear=True)
                 rhythm.nap(0.8)
                 got = self._collect_results(kw)
@@ -1563,6 +1413,7 @@ class WeChatUIA:
                 break
 
         if not results:
+            wxlog.warning("搜索「%s」没有拿到结果（尝试过的关键词：%s）", keyword, keywords)
             return False
 
         if section:
@@ -1581,12 +1432,40 @@ class WeChatUIA:
                 results = exact
 
         chosen = results[0]
-        self._click_ctrl(chosen["cell"])
-        time.sleep(0.7)
-
-        name = self.current_chat()
-        if name and (name == chosen["name"] or name == used_kw):
-            return True
+        name = None
+        for round_no in range(3):
+            try:
+                self._click_ctrl(chosen["cell"])
+                # 点完不一定立刻切过去（弹层重建、点击落空），轮询几次再判。
+                for _ in range(6):
+                    time.sleep(0.25)
+                    name = self.current_chat()
+                    if name and (name == chosen["name"] or name == used_kw
+                                 or chosen["name"] in name):
+                        return True
+            except Exception as exc:
+                # 弹层重建后旧控件会失效，点它会抛 COMError（实测「事件无法调用
+                # 任何订户」）。不能让它冒出去——上层（uia_bridge/WeChatSender）
+                # 会把它当成"微信句柄坏了"去重连，白折腾一轮还判发送失败。
+                wxlog.debug("点搜索结果/读当前会话失败（控件可能已失效）：%s", exc)
+            if round_no >= 2:
+                break
+            # 重采一次结果再点；弹层已经关掉了就把关键词重新粘进搜索框。
+            again = self._collect_results(used_kw, settle=0.8)
+            if not again:
+                try:
+                    box = self._search_box(self._win, expand=True)
+                    if box is not None:
+                        self._paste_into(box, used_kw, clear=True)
+                        rhythm.nap(0.8)
+                except Exception as exc:
+                    wxlog.debug("重新输入搜索词失败：%s", exc)
+                again = self._collect_results(used_kw, settle=0.8)
+            if not again:
+                break
+            chosen = again[0]
+        wxlog.warning("点开搜索结果后当前会话是 %r，与目标 %r 不符",
+                      name, chosen["name"])
         return False
 
     def send_text(self, text: str) -> bool:
@@ -1596,6 +1475,7 @@ class WeChatUIA:
         Ctrl+V 有可能整个落空（焦点没落到输入框上），这时按键照样打下去，
         发出去的会是空消息或上一轮残留的内容。判不达标就不回车并清空。
         """
+        self._send_attempted = False
         if not self.ensure_window():
             return False
         e = self._chat_input()
@@ -1615,6 +1495,8 @@ class WeChatUIA:
                 pass
             return False
         try:
+            # SendKeys 抛异常也可能已经投递回车，调用方不能据 False 重新发送。
+            self._send_attempted = True
             e.SendKeys("{Enter}", waitTime=0.05)
         except Exception:
             return False
@@ -1678,12 +1560,8 @@ class WeChatUIA:
             time.sleep(0.4)
         return False
 
-    def _find_friend_row(self):
-        """找一条对方（friend）消息行控件，供右键头像触发拍一拍。
-
-        消息行 rect 是全宽，方向需按行内内容重心判断（friend 内容靠左，
-        self 靠右）。返回 friend 消息行控件。
-        """
+    def _find_friend_avatar(self, dpi: int) -> Optional[Tuple[int, int]]:
+        """返回对方消息的可见头像位置；按消息行内内容的左右分布区分收发。"""
         lst = self._message_list()
         if lst is None:
             return None
@@ -1694,7 +1572,6 @@ class WeChatUIA:
             return None
         # 可视区（消息列表内部矩形），过滤掉滚出可视区的行
         lr = lst.BoundingRectangle
-        vis_top, vis_bottom = lr.top, lr.bottom
         # 优先文字行，其次其他内容行（动画表情/图片/引用等）
         rows = list(lst.GetChildren())
         for ch in sorted(rows, key=lambda c: c.ClassName != "mmui::ChatTextItemView"):
@@ -1705,12 +1582,14 @@ class WeChatUIA:
                 if cn in ("mmui::ChatItemView", "mmui::ChatSystemInfoItemView"):
                     continue
                 r = ch.BoundingRectangle
-                if r.bottom - r.top < 40:
+                # 头像靠近行顶，长消息的行高不会改变其位置。旧的横向
+                # 偏移 62–80px 在微信 4.2.0 上会点进正文。
+                ax, ay = r.left + round(38 * dpi / 96), r.top + round(24 * dpi / 96)
+                left, top = max(r.left, lr.left), max(r.top, lr.top)
+                right, bottom = min(r.right, lr.right), min(r.bottom, lr.bottom)
+                if not (left <= ax < right and top <= ay < bottom):
                     continue
-                # 行必须在可视区内（含部分露出），排除被遮挡/滚出的行
-                if r.top >= vis_bottom or r.bottom <= vis_top:
-                    continue
-                img = IG.grab(bbox=(r.left, r.top, r.right, r.bottom))
+                img = IG.grab(bbox=(left, top, right, bottom), all_screens=True)
                 arr = np.array(img.convert("RGB"))
                 bg = (arr.max(axis=2) > 235) & ((arr.max(axis=2) - arr.min(axis=2)) < 22)
                 colc = (~bg).sum(axis=0)
@@ -1718,92 +1597,57 @@ class WeChatUIA:
                 if total < 20:
                     continue
                 weighted = sum(x * colc[x] for x in range(len(colc))) / total
-                if weighted < arr.shape[1] * 0.5:
-                    return ch
+                if left + weighted < (r.left + r.right) / 2:
+                    return (ax, ay)
             except Exception:
                 continue
         return None
 
     def poke(self, who: Optional[str] = None) -> bool:
-        """对联系人发起「拍一拍」（右键头像 → 点击拍一拍菜单项）。
-
-        微信 4.x 的拍一拍只能通过右键聊天中对方头像触发，菜单为自绘
-        不暴露 UIA；因此用「右键头像 + 全屏 OCR 定位拍一拍文字」实现。
-        需要 winsdk OCR 可用。
-        """
+        """右键对方头像，只点击本窗口实际弹出的「拍一拍」菜单项。"""
         if not self.ensure_window():
             return False
-        if who and not self.current_chat() == who:
-            if not self.open_chat(who):
-                return False
-        row = self._find_friend_row()
-        if row is None:
+        if who and self.current_chat() != who and not self.open_chat(who):
             return False
-        try:
-            r = row.BoundingRectangle
-        except Exception:
+        if not self.current_chat() or self._win is None:
             return False
-        # 头像位于消息行最左侧约 40-50px 处
-        ax = int(r.left + rhythm.spread(62, 80))
-        ay = int(rhythm.spread(r.top + r.height() * 0.35,
-                               r.top + r.height() * 0.65))
+        hwnd = self._win.NativeWindowHandle
         try:
-            from wechatauto.guia import ScreenOCR
-            import PIL.ImageGrab as IG
+            dpi = ctypes.windll.user32.GetDpiForWindow(wintypes.HWND(hwnd)) or 96
         except Exception:
+            dpi = 96
+        pos = self._find_friend_avatar(dpi)
+        if pos is None or self._poke_menu_item() is not None:
             return False
         rhythm.gate('poke')
-        for attempt in range(2):
-            self._set_cursor(ax, ay)
-            rhythm.nap(0.2)
-            self._right_click()
-            rhythm.nap(1.0)
-            img = IG.grab()
-            res = ScreenOCR.recognize(img)
-            for text, x, y, w, h in res:
-                t = (text or "").replace(" ", "")
-                if "拍一拍" in t or t == "拍一" or t.startswith("拍一"):
-                    # 点在该菜单项矩形内部的一个随机点
-                    cx, cy = rhythm.point((x, y, x + w, y + h))
-                    self._set_cursor(cx, cy)
-                    rhythm.nap(0.2)
-                    self._left_click()
-                    rhythm.nap(0.5)
-                    return True
-        return False
+        try:
+            if (not win32gui.IsWindowEnabled(hwnd) or win32gui.GetForegroundWindow() != hwnd
+                    or win32gui.GetAncestor(win32gui.WindowFromPoint(pos), win32con.GA_ROOT) != hwnd):
+                return False
+        except Exception:
+            return False
+        self._click_at(*pos, right=True)
+        rhythm.nap(0.5)
+        item = self._poke_menu_item()
+        return bool(item is not None and self._uia_click_menu_item(item))
 
-    def _right_click_latest_row(self, who: Optional[str] = None) -> Optional[Tuple[int, int]]:
-        """打开会话并右键最新一条消息行，返回气泡内右键坐标 (x, y)；失败返回 None。"""
-        if not self.ensure_window():
-            return None
-        if who and not self.current_chat() == who:
-            if not self.open_chat(who):
-                return None
-        lst = self._message_list()
-        if lst is None:
-            return None
-        rows = list(lst.GetChildren())
-        # 取可视区内最底部（最新）的消息行；时间分隔行 ChatItemView 跳过
-        candidates = []
-        for ch in rows:
-            try:
-                cn = ch.ClassName or ""
-                if not cn.startswith("mmui::Chat"):
-                    continue
-                if cn in ("mmui::ChatItemView", "mmui::ChatSystemInfoItemView"):
-                    continue
-                r = ch.BoundingRectangle
-                if r.bottom - r.top < 40:
-                    continue
-                candidates.append((ch, r))
-            except Exception:
-                continue
-        if not candidates:
-            return None
-        # 最新消息在可视区底部（消息列表打开即定位在最新），取 bottom 最大者
-        target = max(candidates, key=lambda t: t[1].bottom)
-        ch, r = target
-        # 消息行内取内容重心 x（self 靠右、friend 靠左），y 在行的中段随机取
+    def _poke_menu_item(self):
+        # 正文也可能包含「拍一拍」；只认绑定窗口内可见的原生菜单项。
+        return _find_by(self._win, lambda c: (c.Name or '').strip() == '拍一拍'
+                        and not c.IsOffscreen
+                        and (c.ClassName == 'mmui::XMenuView'
+                             or (c.ControlTypeName == 'MenuItemControl'
+                                 and _aid_hit(c.AutomationId, ('XMenuItem',)))),
+                        max_depth=12, deadline=time.monotonic() + 0.6)
+
+    @staticmethod
+    def _row_content_point(r) -> Tuple[int, int]:
+        """消息行内「气泡内容重心」点：self 靠右、friend 靠左。
+
+        4.2.0 的消息行（ChatTextItemView 等）铺满整窗宽而气泡只占一侧，
+        行中心 x 落在空白处，右键弹不出菜单——右键必须落在气泡像素上。
+        用背景色列投影找内容重心 x；失败退回行中心。
+        """
         try:
             from PIL import ImageGrab as IG
             img = IG.grab(bbox=(r.left, r.top, r.right, r.bottom))
@@ -1821,6 +1665,49 @@ class WeChatUIA:
             cx = (r.left + r.right) // 2
         cy = int(rhythm.spread(r.top + r.height() * 0.35,
                                r.top + r.height() * 0.65))
+        return cx, cy
+
+    def _latest_message_point(self) -> Optional[Tuple[int, int]]:
+        """最新一条消息行内气泡内容的重心（绝对屏幕坐标）；不可用时 None。
+
+        消息行控件铺满整窗宽而气泡只占一侧，行中心落在空白处点不出菜单；
+        表情/贴纸/图片行同样有控件与像素，不依赖 OCR 文字（issue #49）。
+        """
+        lst = self._message_list()
+        if lst is None:
+            return None
+        rows = list(lst.GetChildren())
+        # 取可视区内最底部（最新）的消息行；时间分隔行 ChatItemView 跳过
+        candidates = []
+        for ch in rows:
+            try:
+                cn = ch.ClassName or ""
+                if not cn.startswith("mmui::Chat"):
+                    continue
+                if cn in ("mmui::ChatItemView", "mmui::ChatSystemInfoItemView"):
+                    continue
+                r = ch.BoundingRectangle
+                if r.bottom - r.top < 40:
+                    continue
+                candidates.append(r)
+            except Exception:
+                continue
+        if not candidates:
+            return None
+        # 最新消息在可视区底部（消息列表打开即定位在最新），取 bottom 最大者
+        return self._row_content_point(max(candidates, key=lambda r: r.bottom))
+
+    def _right_click_latest_row(self, who: Optional[str] = None) -> Optional[Tuple[int, int]]:
+        """打开会话并右键最新一条消息行，返回气泡内右键坐标 (x, y)；失败返回 None。"""
+        if not self.ensure_window():
+            return None
+        if who and not self.current_chat() == who:
+            if not self.open_chat(who):
+                return None
+        pos = self._latest_message_point()
+        if pos is None:
+            return None
+        cx, cy = pos
         self._set_cursor(cx, cy)
         rhythm.nap(0.2)
         self._right_click()
@@ -1942,7 +1829,14 @@ class WeChatUIA:
         except Exception:
             return False
         time.sleep(0.1)
-        return True
+        # 必须回读校验：微信 4.2.x 的搜索框（mmui::XValidatorTextEdit）接受 SetValue
+        # 但不报错、也不写进去——实测值仍为空、搜索弹层还会被顺带关掉。以前只看有没有
+        # 抛异常，于是“写成=True”一路往下走，collect 空结果，表现为搜不到人。读不到
+        # 值时按成功算（没有探测能力≠写失败）。
+        got = self._read_edit_value(ctrl)
+        if got is None:
+            return True
+        return (got or "").strip() == (text or "").strip()
 
     def _paste_into(self, ctrl, text: str, clear: bool = True) -> None:
         """点击控件拿焦点，再走剪贴板 Ctrl+V（发送类输入框用这条）。"""
@@ -2019,6 +1913,12 @@ class WeChatUIA:
         win = win or self._win
         if win is None:
             return None
+        # 记录窗和聊天窗使用不同 aid；优先明确锚点，避免拿到其他虚拟列表。
+        hit = _find_by(win, lambda c: c.ClassName == 'mmui::RecyclerListView'
+                       and _aid_hit(getattr(c, 'AutomationId', ''),
+                                    ('chat_message_list', 'chat_log_message_list')))
+        if hit is not None:
+            return hit
 
         def walk(c, d=0):
             if d > 15:
@@ -2036,6 +1936,49 @@ class WeChatUIA:
             return None
 
         return walk(win)
+
+    def scroll_message_list_to_bottom(self, max_rounds: int = 20) -> bool:
+        """把消息列表滚回最底部（最新消息），返回列表是否发生过回滚。
+
+        find_in_message_list 会把列表停在中途，调用方（表情截图等）截完图
+        必须把视口还回去，否则机器人后面发的消息用户根本看不见。判停依据
+        是「最后一行控件的底边不再下沉」：到底后微信会回弹/停在原地，底边
+        连续两轮不变即认为到底。
+        """
+        lst = self._message_list()
+        if lst is None:
+            return False
+        try:
+            r = lst.BoundingRectangle
+            cx = (r.left + r.right) // 2
+            cy = (r.top + r.bottom) // 2
+        except Exception:
+            return False
+        self._set_cursor(cx, cy)
+        moved = False
+        last_bottom = None
+        stable = 0
+        for _ in range(max_rounds):
+            bottom = None
+            try:
+                kids = lst.GetChildren()
+                if kids:
+                    bottom = kids[-1].BoundingRectangle.bottom
+            except Exception:
+                bottom = None
+            if bottom is not None and last_bottom is not None:
+                if bottom > last_bottom + 1:
+                    moved = True
+                    stable = 0
+                else:
+                    stable += 1
+                    if stable >= 2:
+                        break
+            if bottom is not None:
+                last_bottom = bottom
+            self._mouse_wheel(-360)
+            rhythm.nap(0.25)
+        return moved
 
     def find_in_message_list(self, predicate, match_last: bool = False,
                              max_scrolls: int = 40) -> Optional[Tuple]:

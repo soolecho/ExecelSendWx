@@ -26,6 +26,16 @@ class WxParam:
     # 监听消息时间间隔，单位秒
     LISTEN_INTERVAL: int = 1
 
+    # 发送后回读数据库确认「这条真落库了」的轮询间隔与等待上限，单位秒。
+    # 微信写库是异步的（还要 checkpoint/WAL 合并），一次读不到不等于没发出去，
+    # 所以这里本来就是「先读一次，没有就隔 DB_VERIFY_INTERVAL 再读，最多读到
+    # DB_VERIFY_TIMEOUT」。默认值就是这套逻辑一开始写死的 1 秒 / 8 秒。
+    # 调大的场景：机器慢、群多、库里消息多，解密+查询本身要几百毫秒到几秒；
+    # 调小的场景：批量发送想要快反馈（注意每读一次都是一次真解密，别调到 0 附近）。
+    # 上限到 0 表示「只读一次就判」，与老的 verify=False 之外的最省行为一致。
+    DB_VERIFY_INTERVAL: float = 1.0
+    DB_VERIFY_TIMEOUT: float = 8.0
+
     # 监听执行器线程池大小
     LISTENER_EXCUTOR_WORKERS: int = 4
 
@@ -54,6 +64,18 @@ class WxParam:
     # 影响面：发送主路径（UIA）不受影响；像素探针类判断（输入框定位、
     # 面板非空白、高亮行检测）不依赖 OCR，仍然可用。
     ENABLE_OCR: bool = True
+
+    # 是否允许「热激活」控件树：往运行中的微信进程 WriteProcessMemory 写 1 字节，
+    # 把 Weixin.dll 里的 Qt accessibility gate 置 1，让 UIA 能看到 mmui 子树。
+    # 默认开（行为不变）。关掉后既不写微信进程内存，也不改系统读屏标志；
+    # 所有 UIA 路径按「控件树不可用」直接失败/返回 False，由调用方降级到
+    # OCR + 坐标发送（等价于微信把控件树屏蔽了的状态）。
+    ENABLE_HOT_ACTIVATE: bool = True
+
+    # 取消朋友圈点赞时，若无法确认当前已点赞（没有明确「取消」入口，只有「赞」
+    # 切换按钮），默认直接失败，避免反向点赞。仅在明确需要兼容切换按钮版本时才
+    # 由调用方显式开启 MOMENT_UNLIKE_TOGGLE_FALLBACK。
+    MOMENT_UNLIKE_TOGGLE_FALLBACK: bool = False
 
 class WxResponse(dict):
     def __init__(self, status: str, message: str, data: dict = None):

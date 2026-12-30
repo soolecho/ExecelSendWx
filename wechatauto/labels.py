@@ -12,7 +12,7 @@
 三条实测出来的关键事实（不写下来一定会踩）：
 
 1. **通讯录管理是另一个顶层窗口**，不在主窗子树里。所以本模块所有查找都以
-   ``FindWindowW('Qt51514QWindowIcon', '通讯录管理')`` 拿到的窗口为根，
+   同一微信进程内标题为「通讯录管理」的窗口为根，
    而不是 :attr:`WeChatUIA._win`。右键菜单、「微信添加成员」选择框同理，
    都是各自独立的顶层小窗。
 2. **每次点击之前必须把目标窗口抬到最前，并校验落点归属**。实测：主窗盖住
@@ -55,6 +55,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from wechatauto import rhythm
 from wechatauto.logger import wxlog
 
+try:
+    import win32gui
+except ImportError:
+    win32gui = None
+
 # ---------------------------------------------------------------------------
 # 实测锚点（微信 4.1.15.13；类名/文案逐条来自 label_probe\\ 里的树快照）
 # ---------------------------------------------------------------------------
@@ -73,6 +78,8 @@ FOLDER_ROW_CLS = "mmui::ContactsManagerControlFolderCell"   # '朋友权限' / '
 GROUP_FOLDER = "标签"        # 折叠时整组标签行（含「新建标签」）都不在树里
 DETAIL_CELL_CLS = "mmui::ContactsManagerDetailCell"       # name='昵称  标签'
 DETAIL_LIST_CLS = "mmui::ContactsManagerDetailView"
+DETAIL_EMPTY_TEXT = "当前标签暂无成员"
+DETAIL_HEADER_CLS = "mmui::ContactsManagerHBoxlayoutClickArea"
 PICKER_ROW_CLS = "mmui::SPSelectionContactRow"            # CheckBoxControl
 # 在选择框里**搜过之后**，结果行换了个类名（实测 4.1.15.13：容器也从
 # StickyHeaderRecyclerListView 变成 SearchContactView/XTableView）
@@ -92,7 +99,7 @@ BTN_CONFIRM_DELETE = "删除"
 BTN_REMOVE_MEMBER = "移出标签"
 BTN_SET_LABEL = "设置标签"
 BTN_UNCHECK = "取消选择"
-CHECKBOX_INSET_PX = 70        # 成员行左侧圆形复选框：实测在行左边缘 +70px
+CHECKBOX_INSET_PX = 70        # 转发选择框行左缘的固定复选框锚点
 
 VK_CONTROL, VK_V, VK_RETURN = 0x11, 0x56, 0x0D
 KEYEVENTF_KEYUP = 0x0002
@@ -200,10 +207,46 @@ class LabelOps:
         return self._db
 
     # ---------------------------------------------------------------- 窗口层
+    def _account_windows(self) -> Tuple[int, List[int]]:
+        """当前账号的可见顶层窗口；显式绑定失效时不改用别的账号。"""
+        if win32gui is None:
+            return 0, []
+        uia = self.uia
+        if uia.hwnd is not None:
+            candidates = uia._candidate_hwnds()
+            if not candidates:
+                return 0, []
+            anchor, pid = candidates[0], uia._bound_pid
+        else:
+            main = uia._win or uia._find_main()
+            anchor = int(getattr(main, "NativeWindowHandle", 0) or 0)
+            pid = uia._pid_from_hwnd(anchor) if anchor else None
+        if not pid:
+            return 0, []
+        windows = []
+
+        def collect(hwnd, _):
+            if win32gui.IsWindowVisible(hwnd) and uia._pid_from_hwnd(hwnd) == pid:
+                windows.append(hwnd)
+            return True
+
+        win32gui.EnumWindows(collect, None)
+        return anchor, windows
+
+    @staticmethod
+    def _titled_window(windows: Sequence[int], title: str) -> int:
+        for hwnd in windows:
+            try:
+                if (win32gui.GetWindowText(hwnd) == title
+                        and win32gui.GetClassName(hwnd) == QT_SHELL_CLS):
+                    return hwnd
+            except win32gui.error:
+                continue  # 枚举后窗口可能已关闭
+        return 0
+
     def _top(self, title: str) -> int:
-        if _USER32 is None:
-            return 0
-        return int(_USER32.FindWindowW(QT_SHELL_CLS, title) or 0)
+        _, windows = self._account_windows()
+        return self._titled_window(windows, title)
 
     def _control(self, hwnd: int):
         import uiautomation as auto
@@ -366,40 +409,18 @@ class LabelOps:
         ``Qt51514QWindowIcon`` / ``Qt51514QWindowToolSaveBits``，标题 'Weixin'）。
         把它们当主窗子树来找，是这一类「点了没反应」的共同根因。
         """
-        if _USER32 is None:
-            return []
-        main_h = int(getattr(self.uia._win, "NativeWindowHandle", 0) or 0) \
-            if self.uia._win is not None else 0
-        anchor = main_h or self._top(MGR_TITLE)
-        if not anchor:
-            return []
-        mp = wintypes.DWORD()
-        _USER32.GetWindowThreadProcessId(anchor, ctypes.byref(mp))
-        if not mp.value:
-            return []
-        keep = {anchor, self._top(MGR_TITLE)}
+        anchor, windows = self._account_windows()
+        keep = {anchor, self._titled_window(windows, MGR_TITLE)}
         out: List[Tuple[int, object]] = []
-        Proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
-
-        def cb(h, l):
+        for h in windows:
+            if h in keep:
+                continue
             try:
-                h = int(h)
-                if h in keep or not _USER32.IsWindowVisible(h):
-                    return True
-                p = wintypes.DWORD()
-                _USER32.GetWindowThreadProcessId(h, ctypes.byref(p))
-                if p.value != mp.value:
-                    return True             # 不是微信的窗口，一律不算弹层
-                r = wintypes.RECT()
-                _USER32.GetWindowRect(h, ctypes.byref(r))
-                if r.right - r.left < 80 or r.bottom - r.top < 60:
-                    return True
-                out.append((h, self._control(h)))
+                left, top, right, bottom = win32gui.GetWindowRect(h)
+                if right - left >= 80 and bottom - top >= 60:
+                    out.append((h, self._control(h)))
             except Exception:
-                pass
-            return True
-
-        _USER32.EnumWindows(Proc(cb), 0)
+                continue
         return out
 
     def close_stray_picker(self) -> bool:
@@ -896,6 +917,7 @@ class LabelOps:
             now = self.find_label(label, op.get("win")) if op["ok"] else None
             out["count_after"] = now["count"] if now else None
             if now is None or now["count"] <= count_before:
+                out["ok"] = False
                 out["verified"] = False
                 out["reason"] = "count-unchanged：点了完成但标签行上的人数没变"
             else:
@@ -952,18 +974,55 @@ class LabelOps:
             time.sleep(0.5)
 
     def _selected_count(self, picker) -> Optional[int]:
-        """读「已选择N个联系人」；读不到返回 None（表示这条判据不可用，不猜 0）。"""
-        for nm in self._names(picker, 300):
-            m = SELECTED_RE.search(nm)
-            if m:
-                return int(m.group(1))
-        return None
+        """读取合并文案或管理窗同一行的「已选择 / N / 人」；不明时不猜 0。"""
+        counts = set()
+        stack = [(picker, 0)]
+        while stack:
+            control, depth = stack.pop()
+            if control is None or depth > 30:
+                continue
+            try:
+                match = SELECTED_RE.search((control.Name or "").strip())
+                if match:
+                    counts.add(int(match.group(1)))
+                children = list(control.GetChildren())
+                for index, child in enumerate(children[:-1]):
+                    if (child.Name or "").strip() != "已选择":
+                        continue
+                    number = children[index + 1]
+                    text = (number.Name or "").strip()
+                    if number.ControlTypeName == "ButtonControl" and text.isdecimal():
+                        counts.add(int(text))
+                stack.extend((child, depth + 1) for child in children)
+            except Exception as exc:
+                wxlog.debug("读取选择人数失败：%s", exc)
+                return None
+        return next(iter(counts)) if len(counts) == 1 else None
+
+    def _detail_checkbox_point(self, win, cell) -> Optional[Tuple[int, int]]:
+        """选择框不进 UIA，用行左界和昵称列左界之间的选择列定位，避免点到头像。"""
+        try:
+            headers = [header for header in self._rows(win, DETAIL_HEADER_CLS)
+                       if (header.Name or "").strip() == "昵称"]
+            if len(headers) != 1:
+                return None
+            row = cell.BoundingRectangle
+            header = headers[0].BoundingRectangle
+            width = header.left - row.left
+            if (row.width() <= 0 or row.height() <= 0 or header.width() <= 0
+                    or header.height() <= 0 or header.bottom > row.top
+                    or not 0 < width < row.width() or width > row.height() * 2):
+                return None
+            return (row.left + header.left) // 2, (row.top + row.bottom) // 2
+        except Exception as exc:
+            wxlog.debug("读取成员选择列失败：%s", exc)
+            return None
 
     def remove_members(self, label: str, members: Sequence[str]) -> Dict:
         """选中标签 → 勾成员行左侧复选框 → 底部「移出标签」。
 
-        复选框**不进 UIA**（成员行是叶子节点），实测位置在行左边缘 +70px；
-        选中后底部会浮出「已选择 N 人 / 取消选择 / 设置标签 / 移出标签 / 删除」。
+        复选框不进 UIA，依据当前选择列定位；每次点击后核实选择人数增加，
+        不能把点击投递成功或已有操作栏当作勾选成功。
         """
         label = (label or "").strip()
         names = [str(m).strip() for m in (members or []) if str(m).strip()]
@@ -984,8 +1043,14 @@ class LabelOps:
             return r
         time.sleep(1.2)
         ph, win = self._root(MGR_TITLE)
+        selected = self._selected_count(win)
+        if selected not in (None, 0) or (selected is None and self._find(
+                win, (BTN_REMOVE_MEMBER,), contains=False) is not None):
+            return _result(False, "selection-not-empty：已有选择或选择人数读不到，不移出",
+                           label=label, selected=selected)
+        selected = 0
         clicked, missing = [], []
-        for nm in names:
+        for nm in dict.fromkeys(names):
             cell = None
             for c in self._rows(win, DETAIL_CELL_CLS):
                 raw = (c.Name or "").strip()
@@ -995,13 +1060,26 @@ class LabelOps:
             if cell is None:
                 missing.append(nm)
                 continue
-            rr = cell.BoundingRectangle
-            # 复选框是**窄目标**而且不进 UIA（只能按实测锚点打：行左边缘 +70px），
-            # 抖 x 就直接点空了——这一击故意留在固定点上，不跟着 rhythm.point 抖。
-            got = self._click(ph, cell,
-                              at=(rr.left + CHECKBOX_INSET_PX, (rr.top + rr.bottom) // 2))
-            (clicked if got["ok"] else missing).append(nm)
-            ph, win = self._root(MGR_TITLE)
+            point = self._detail_checkbox_point(win, cell)
+            if point is None:
+                return _result(False, "no-checkbox：选择列位置不明确，不点击成员行",
+                               label=label, clicked=clicked, missing=missing, member=nm)
+            got = self._click(ph, cell, at=point)
+            if not got["ok"]:
+                return dict(got, label=label, clicked=clicked, missing=missing, member=nm)
+            deadline = time.monotonic() + self.appear_timeout
+            while True:
+                ph, win = self._root(MGR_TITLE)
+                actual = self._selected_count(win)
+                if actual == selected + 1:
+                    selected = actual
+                    clicked.append(nm)
+                    break
+                if time.monotonic() >= deadline or actual not in (None, selected):
+                    return _result(False, "not-selected：点击后选择人数未按预期增加，不移出",
+                                   label=label, clicked=clicked, missing=missing, member=nm,
+                                   selected_before=selected, selected_after=actual)
+                time.sleep(0.2)
         if not clicked:
             return _result(False, "no-member：一个都没勾上（成员只列可视区，"
                                   "或者名字和显示名不一致）", label=label,
@@ -1020,6 +1098,10 @@ class LabelOps:
         count_after = now["count"] if now else None
         if count_after is None or count_after >= count_before:
             return _result(False, "count-unchanged：点了移出但人数没变",
+                           label=label, clicked=clicked, missing=missing,
+                           count_before=count_before, count_after=count_after)
+        if count_after != count_before - len(clicked):
+            return _result(False, "count-mismatch：人数变化与已选成员数不一致",
                            label=label, clicked=clicked, missing=missing,
                            count_before=count_before, count_after=count_after)
         return _result(True, "ok", label=label, clicked=clicked, missing=missing,
@@ -1055,8 +1137,16 @@ class LabelOps:
         deadline = time.time() + self.appear_timeout
         while time.time() < deadline:
             _h, win = self._root(MGR_TITLE)
-            if win is not None and self._rows(win, DETAIL_CELL_CLS):
-                break
+            if win is not None:
+                if self._rows(win, DETAIL_CELL_CLS):
+                    break
+                # 4.2.0.53 的空标签只有空态文案，没有详情列表容器。
+                empty_text = self._find(win, (DETAIL_EMPTY_TEXT,), contains=False) \
+                    if row["count"] == 0 else None
+                if empty_text is not None and not getattr(empty_text, "IsOffscreen", False):
+                    return _result(True, "bottom", label=label, members=[], count=0,
+                                   scrolls=0, rewinds=0, gapped=False, complete=True,
+                                   detail="bottom")
             time.sleep(0.4)
         # 实测：这个窗口**留着上一次的滚动位置**，再点一次同一个标签行也不会回到
         # 顶部。不倒回去就从中间开始数，数到「下面没新行」还以为取全了（真机第一次

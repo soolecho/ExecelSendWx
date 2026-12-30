@@ -33,7 +33,7 @@ from wechatauto import uia
 from wechatauto import rhythm
 from wechatauto.languages import MOMENTS, get_lang
 from wechatauto.logger import wxlog
-from wechatauto.param import WxResponse
+from wechatauto.param import WxParam, WxResponse
 from wechatauto.ui.base import BaseUISubWnd
 from wechatauto.utils.tools import find_all_windows_from_root
 from wechatauto.utils.win32 import SetClipboardText
@@ -42,6 +42,12 @@ from wechatauto.utils.win32 import SetClipboardText
 # 多候选 dims 消歧的字节数偏差上限（绝对），相对 feed size 的 10% 同时生效。
 # 真图不在缓存 + 同尺寸多张缓存图时，偏差超限即拒绝，避免无关图冒充。
 _MAX_SIZE_DEV = 512
+
+
+def _unlike_toggle_allowed(allow_toggle: Optional[bool]) -> bool:
+    if allow_toggle is not None:
+        return bool(allow_toggle)
+    return bool(getattr(WxParam, 'MOMENT_UNLIKE_TOGGLE_FALLBACK', False))
 
 
 def _asset_path(name: str) -> Optional[str]:
@@ -181,10 +187,13 @@ def _is_layout_decoration_cell(class_name: str, name: str) -> bool:
     """判断一个 ListItem 是否为合并布局的装饰性 cell（非动态正文）。
 
     合并布局下每条动态在时间线里摊成同一层的 3 个 ListItem：正文
-    （``TimelineContentCell``）、评论区（Name ``评论区``）、余下计数
-    （Name ``余下N条``）。这里识别并剔除后两者，避免污染动态列表。
+    （``TimelineContentCell``；4.2.0 起带图帖的正文并入
+    ``TimelineGridImageCell``，广告帖为 ``TimelineAdNormalCell`` /
+    ``TimelineAdBaseCardImageCell``）、评论区（Name ``评论区``）、
+    余下计数（Name ``余下N条``）。这里识别并剔除后两者，避免污染动态列表。
     """
-    if 'ContentCell' in class_name:
+    if any(k in class_name for k in ('ContentCell', 'GridImageCell',
+                                     'AdNormalCell', 'AdBaseCard')):
         return False
     name = (name or '').strip()
     if not name:
@@ -1034,12 +1043,12 @@ class Moment:
                     keyword: Optional[str]) -> Optional[int]:
         """返回目标在 db_posts 中的索引（最新在前，0=最顶部）。"""
         for i, f in enumerate(db_posts):
-            if publisher and f.get('nickname') == publisher:
-                return i
-            if keyword and keyword in f.get('text', ''):
+            publisher_matches = not publisher or f.get('nickname') == publisher
+            keyword_matches = not keyword or keyword in f.get('text', '')
+            if publisher_matches and keyword_matches and (publisher or keyword):
                 return i
         # 以关键词子串尽量宽松再找一次
-        if keyword:
+        if keyword and not publisher:
             for i, f in enumerate(db_posts):
                 if keyword in f.get('text', ''):
                     return i
@@ -1051,27 +1060,24 @@ class Moment:
 
         优先复用 item 的解析结果；取不到时退回匹配 control.Name 原文。
         """
-        if publisher:
-            try:
-                if item.publisher == publisher:
-                    return True
-            except Exception:
-                pass
-            name = (item.control.Name or '')
-            if publisher in name:
-                return True
-            return False
-        if keyword:
-            try:
-                if keyword in item.text:
-                    return True
-            except Exception:
-                pass
-            name = (item.control.Name or '')
-            if keyword in name:
-                return True
-            return False
-        return False
+        try:
+            name = item.control.Name or ''
+        except Exception:
+            name = ''
+
+        try:
+            publisher_matches = not publisher or item.publisher == publisher
+        except Exception:
+            publisher_matches = not publisher or publisher in name
+        if publisher and not publisher_matches:
+            publisher_matches = publisher in name
+        try:
+            keyword_matches = not keyword or keyword in item.text
+        except Exception:
+            keyword_matches = not keyword or keyword in name
+        if keyword and not keyword_matches:
+            keyword_matches = keyword in name
+        return bool((publisher or keyword) and publisher_matches and keyword_matches)
 
     def find_moment(self, publisher: Optional[str] = None,
                     keyword: Optional[str] = None,
@@ -1699,33 +1705,51 @@ class Moment:
             wxlog.debug(f'点击浮层按钮 {name} 失败：{e}')
             return False
 
-    def _like_open(self, cancel: bool = False) -> bool:
-        """在 “…” 浮层已弹出的前提下，点击「赞」（``cancel=True`` 用于取消赞）。
+    def _like_open_status(self, cancel: bool = False,
+                          allow_toggle: Optional[bool] = None) -> str:
+        """在 “…” 浮层已弹出的前提下点击点赞/取消按钮，返回动作状态。
 
-        取消赞在有的版本里是独立文案「取消」，有的版本还是那个「赞」按钮再点
-        一次，所以先按取消文案找，找不到再点「赞」。
+        ``cancel=True`` 时只认明确的「取消」入口：找不到就返回 ``unknown``，
+        绝不盲点「赞」（部分版本「赞」是切换按钮，状态不明时会反向点赞）。
+        仅当调用方或 ``WxParam.MOMENT_UNLIKE_TOGGLE_FALLBACK`` 显式允许时，
+        才退到「赞」切换按钮，返回 ``toggle_cancelled``。
         """
         rhythm.gate('like')
-        names = ([_lang(MOMENTS, '取消'), _lang(MOMENTS, '赞')] if cancel
-                 else [_lang(MOMENTS, '赞')])
-        for nm in names:
-            if self._click_float_button(nm, timeout=2.5):
-                return True
-        return False
+        if not cancel:
+            return 'liked' if self._click_float_button(_lang(MOMENTS, '赞'), timeout=2.5) else 'failed'
+        if self._click_float_button(_lang(MOMENTS, '取消'), timeout=2.5):
+            return 'cancelled'
+        if not _unlike_toggle_allowed(allow_toggle):
+            wxlog.warning('未找到明确的「取消」入口，按安全策略不点击「赞」（避免反向点赞）')
+            return 'unknown'
+        if self._click_float_button(_lang(MOMENTS, '赞'), timeout=2.5):
+            return 'toggle_cancelled'
+        return 'failed'
+
+    def _like_open(self, cancel: bool = False,
+                   allow_toggle: Optional[bool] = None) -> bool:
+        """在 “…” 浮层已弹出的前提下点击「赞」；``cancel=True`` 用于取消赞。"""
+        return self._like_open_status(cancel=cancel, allow_toggle=allow_toggle) in (
+            'liked', 'cancelled', 'toggle_cancelled')
 
     def LikeMoment(self, publisher: Optional[str] = None,
                    keyword: Optional[str] = None, db=None,
-                   max_screens: int = 300, max_retry: int = 8) -> WxResponse:
-        """一键：定位指定朋友圈 -> 点击 “…” -> 点赞。
+                   max_screens: int = 300, max_retry: int = 8,
+                   cancel: bool = False,
+                   allow_toggle: Optional[bool] = None) -> WxResponse:
+        """一键：定位指定朋友圈 -> 点击 “…” -> 点赞 / 取消点赞。
 
         Args:
             publisher: 发布者昵称。
             keyword: 正文关键词。
             db: 可选 MomentDB 标尺。
             max_screens / max_retry: 滚动定位 / “…” 重试上限。
+            cancel: True 时取消点赞；状态不明默认失败，不盲点「赞」。
+            allow_toggle: 是否允许在取消时用「赞」切换按钮兜底；None 时读
+                ``WxParam.MOMENT_UNLIKE_TOGGLE_FALLBACK``。
 
         Returns:
-            WxResponse。
+            WxResponse，``data['state']`` 区分已取消 / 状态不明 / 失败。
         """
         if not publisher and not keyword:
             return WxResponse.failure('LikeMoment 缺少定位条件')
@@ -1733,7 +1757,8 @@ class Moment:
                                 db=db, max_screens=max_screens)
         if item is None:
             return WxResponse.failure('未能定位到目标朋友圈')
-        return self.Like(item, max_retry=max_retry)
+        return self.Like(item, cancel=cancel, max_retry=max_retry,
+                         allow_toggle=allow_toggle)
 
 
     def _comment_open(self) -> bool:
@@ -2275,20 +2300,37 @@ class Moment:
         return menu
 
     def Like(self, item: MomentItem, cancel: bool = False,
-             max_retry: int = 8) -> WxResponse:
+             max_retry: int = 8,
+             allow_toggle: Optional[bool] = None) -> WxResponse:
         """点赞 / 取消点赞一条动态。
 
         先走 “…” 浮层那条（``LikeMoment`` 用的同一条，也是录屏里跑通过的那条），
         弹不出浮层再退回 ``MomentActionMenu`` 老路线。以前这两个方法各走一条，
         浮层路线一改就只剩 ``LikeMoment`` 能用——同一个动作不该留两份实现。
+
+        取消点赞默认严格安全：只在确认「取消」入口时执行，状态不明直接返回
+        ``data={'state': 'unknown'}`` 的失败，避免反向点赞。需要兼容「赞」切换
+        按钮的版本时，传 ``allow_toggle=True`` 或设置
+        ``WxParam.MOMENT_UNLIKE_TOGGLE_FALLBACK=True``。
         """
-        if self._locate_more_click(item, max_retry=max_retry) and self._like_open(cancel=cancel):
-            return WxResponse.success('已取消点赞' if cancel else '点赞成功')
+        if self._locate_more_click(item, max_retry=max_retry):
+            state = self._like_open_status(cancel=cancel, allow_toggle=allow_toggle)
+            if state == 'unknown':
+                return WxResponse.failure('无法确认已点赞状态，未执行取消点赞',
+                                          data={'state': 'unknown'})
+            if state != 'failed':
+                msg = {
+                    'liked': '点赞成功',
+                    'cancelled': '已取消点赞',
+                    'toggle_cancelled': '已通过切换按钮取消点赞',
+                }[state]
+                return WxResponse.success(msg, data={'state': state})
         menu = self._invoke_action_menu(item)
         if not menu:
-            return WxResponse.failure('未能打开朋友圈操作菜单')
+            return WxResponse.failure('未能打开朋友圈操作菜单',
+                                      data={'state': 'failed'})
         try:
-            return menu.like(cancel)
+            return menu.like(cancel, allow_toggle=allow_toggle)
         finally:
             menu.close()
 
@@ -2832,17 +2874,38 @@ class MomentActionMenu(BaseUISubWnd):
                 return child
         return None
 
-    def like(self, cancel: bool = False) -> WxResponse:
-        target_names = [_lang(MOMENTS, '赞')]
-        if cancel:
-            target_names.insert(0, _lang(MOMENTS, '取消'))
+    def like(self, cancel: bool = False,
+             allow_toggle: Optional[bool] = None) -> WxResponse:
+        """点赞 / 取消点赞。
 
-        button = self._find_button(target_names)
+        取消点赞时按安全默认只认明确「取消」按钮；状态不明返回失败而不点「赞」，
+        避免反向点赞。兼容切换按钮版本需显式 ``allow_toggle=True`` 或设置
+        ``WxParam.MOMENT_UNLIKE_TOGGLE_FALLBACK=True``。
+        """
+        cancel_name = _lang(MOMENTS, '取消') if cancel else None
+        button = self._find_button([cancel_name]) if cancel else None
+        if button is not None:
+            rhythm.gate('like')
+            button.Click()
+            return WxResponse.success('已取消点赞', data={'state': 'cancelled'})
+        if cancel:
+            if not _unlike_toggle_allowed(allow_toggle):
+                wxlog.warning('未找到明确的「取消」按钮，按安全策略不点击「赞」')
+                return WxResponse.failure('无法确认已点赞状态，未执行取消点赞',
+                                          data={'state': 'unknown'})
+            button = self._find_button([_lang(MOMENTS, '赞')])
+            if button is None:
+                return WxResponse.failure('未找到点赞按钮', data={'state': 'failed'})
+            rhythm.gate('like')
+            button.Click()
+            return WxResponse.success('已通过切换按钮取消点赞',
+                                      data={'state': 'toggle_cancelled'})
+        button = self._find_button([_lang(MOMENTS, '赞')])
         if not button:
-            return WxResponse.failure('未找到点赞按钮')
+            return WxResponse.failure('未找到点赞按钮', data={'state': 'failed'})
         rhythm.gate('like')
         button.Click()
-        return WxResponse.success('操作成功')
+        return WxResponse.success('点赞成功', data={'state': 'liked'})
 
     def comment(self) -> WxResponse:
         button = self._find_button([_lang(MOMENTS, '评论')])
@@ -3039,7 +3102,8 @@ class MomentDB:
         finally:
             conn.close()
 
-        feeds = [self.parse_feed(r["content"], r["user_name"]) for r in rows]
+        feeds = [self.parse_feed(r["content"], r["user_name"], tid=r["tid"])
+                 for r in rows]
         if want_since or want_until or want_key:
             out = []
             kw = keyword
@@ -3065,7 +3129,7 @@ class MomentDB:
             ).fetchone()
         finally:
             conn.close()
-        return self.parse_feed(r["content"], r["user_name"]) if r else None
+        return self.parse_feed(r["content"], r["user_name"], tid=r["tid"]) if r else None
 
     def get_my_moments(self, limit: int = 20) -> List[dict]:
         return self.get_moments(limit=limit, username=self.db.wxid)
@@ -3175,7 +3239,8 @@ class MomentDB:
     # ------------------------------------------------------------------
     # XML 解析
     # ------------------------------------------------------------------
-    def parse_feed(self, xml: str, fallback_user: str = "") -> dict:
+    def parse_feed(self, xml: str, fallback_user: str = "",
+                   tid: Optional[int] = None) -> dict:
         if isinstance(xml, bytes):
             xml = xml.decode("utf-8", "replace")
         m = re.search(r"<id>(\d+)</id>", xml)
@@ -3235,7 +3300,7 @@ class MomentDB:
 
         return {
             "id": feed_id,
-            "tid": fallback_user,
+            "tid": tid if tid is not None else feed_id,
             "username": author,
             "nickname": self._nick(author),
             "text": text,
