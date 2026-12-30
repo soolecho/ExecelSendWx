@@ -9,6 +9,7 @@
 import hashlib
 import os
 import re
+import time
 from typing import Dict, List, Optional, Tuple
 
 from . import wps_cloud
@@ -695,7 +696,8 @@ def airsync_append(
 
     # ---------- 第 2 步：批量写入（写值 + 跟随上方行格式） ----------
     address = f"{_col_letter(col_begin)}{insert_row}:{_col_letter(col_end)}{insert_row + len(data_rows) - 1}"
-    ok, body = _call(
+    ok, body = _airsync_busy_retry(
+        _call,
         {
             "function": "setRangeValuesWithFormat",
             "address": address,
@@ -717,7 +719,8 @@ def airsync_append(
     )
     if not ok_flag:
         # 脚本端未实现 setRangeValuesWithFormat（旧脚本库）→ 回退纯写值
-        ok_fb, body_fb = _call(
+        ok_fb, body_fb = _airsync_busy_retry(
+            _call,
             {
                 "function": "setRangeValues",
                 "address": address,
@@ -745,7 +748,8 @@ def airsync_append(
         return True, detail
     if insert_row <= 1:
         return True, detail + "；公式下拉跳过（目标表还没有可参考的上一行）"
-    okf, bodyf = _call({
+    # 公式下拉前刚写完数据，WPS 可能还在处理上一个操作：失败时间隔重试一次
+    okf, bodyf = _airsync_busy_retry(_call, {
         "function": "copyFillDown",
         "thisSheetName": sheet or "",
         "columns": fill_letters,
@@ -781,6 +785,27 @@ def _airsync_col_index(spec: str) -> Optional[int]:
             n = n * 26 + (ord(ch) - 64)
         return n
     return None
+
+
+def _airsync_busy_retry(call, argv: dict, attempts: int = 3,
+                        delay: float = 0.5) -> tuple:
+    """执行一次写操作，遇「WPS 正忙 / 操作被中断」时间隔重试。
+
+    WPS 智能表格对同一文档的写操作是串行的：前一次写入（或表格重算）还没落地时，
+    新请求会被判为 "The operation was unexpectedly interrupted, please check if
+    other operations are in progress"。这里最多试 attempts 次，间隔 0.5s、1.0s 递增；
+    遇到脚本自身错误（函数不存在等）立即放弃，重试也没用。
+    """
+    ok, body = call(argv)
+    for attempt in range(attempts - 1):
+        if ok and not body.get("non_json") and _airsync_result_ok(body):
+            return ok, body
+        if re.search(r"not a function|undefined|not defined|未定义|缺少",
+                     _airsync_result_error(body), re.IGNORECASE):
+            return ok, body
+        time.sleep(delay * (attempt + 1))
+        ok, body = call(argv)
+    return ok, body
 
 
 def _airsync_result_ok(body: dict) -> bool:
@@ -1076,7 +1101,7 @@ def airsync_append_mapped(
             values = list(values) + [""] * (row_count - len(values))
         col = _col_letter(idx)
         addr = f"{col}{insert_row}:{col}{insert_row + row_count - 1}"
-        ok, body = _call({
+        ok, body = _airsync_busy_retry(_call, {
             "function": "setRangeValuesWithFormat",
             "address": addr,
             "values": [[v] for v in values[:row_count]],
@@ -1084,7 +1109,7 @@ def airsync_append_mapped(
             "formatFromRow": max(header_row, insert_row - 1),
         })
         if not (ok and not body.get("non_json") and _airsync_result_ok(body)):
-            ok2, body2 = _call({
+            ok2, body2 = _airsync_busy_retry(_call, {
                 "function": "setRangeValues",
                 "address": addr,
                 "values": [[v] for v in values[:row_count]],
@@ -1098,7 +1123,8 @@ def airsync_append_mapped(
     fill_detail = ""
     if fill_idx:
         letters = [_col_letter(i) for i in fill_idx]
-        ok, body = _call({
+        # 逐列写完后 WPS 可能仍在落盘：公式下拉失败时间隔重试一次
+        ok, body = _airsync_busy_retry(_call, {
             "function": "copyFillDown",
             "thisSheetName": sheet or "",
             "columns": letters,

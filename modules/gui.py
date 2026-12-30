@@ -10718,6 +10718,7 @@ class MonitorTab(QWidget):
         existing = self.store.get(tid)
         if existing is not None:
             task.airsync_written_keys = list(existing.airsync_written_keys or [])
+            task.airsync_pending = list(getattr(existing, "airsync_pending", []) or [])
             task.baseline = dict(existing.baseline or {})
             task.seen_files = dict(existing.seen_files or {})
             task.fail_streak = int(getattr(existing, "fail_streak", 0) or 0)

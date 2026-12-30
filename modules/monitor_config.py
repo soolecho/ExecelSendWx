@@ -378,6 +378,10 @@ class MonitorTask:
     # 同一批因微信发送失败保留基线重试时，若行键与已写标记一致则跳过 airsync 重复写入；
     # 微信发送全部成功后随基线推进一并清空。旧配置默认空 = 正常写入。
     airsync_written_keys: List[str] = field(default_factory=list)
+    # 智能表格「待补写」队列：写表失败（WPS 正忙/操作被中断）时本轮数据先入队，
+    # 微信/企微照常发送且不再整批重推；下一轮轮询只补写表格、不重发消息。
+    # 每批 {"kind","rows","keys","remark","headers"}，最多保留最近 20 批。
+    airsync_pending: List[Dict] = field(default_factory=list)
     # 发送渠道（v1.8.0）：微信发送开关（默认开，兼容旧配置）；企业微信 webhook 群机器人发送。
     # 两渠道各自独立开关，可单用可同用；企微发送为纯 HTTP，不占用微信发送批次锁。
     wx_enabled: bool = True
@@ -520,6 +524,10 @@ class MonitorTask:
                 str(k) for k in data.get("airsync_written_keys", [])
                 if isinstance(k, (str, int, float))
             ],
+            airsync_pending=[
+                b for b in (data.get("airsync_pending") or [])
+                if isinstance(b, dict) and isinstance(b.get("rows"), list)
+            ][-20:],
             fail_streak=max(0, _i("fail_streak", 0)),
             fail_file=_s("fail_file"),
             wx_enabled=_b("wx_enabled", True),
