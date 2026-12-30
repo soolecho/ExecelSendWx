@@ -304,8 +304,16 @@ class UiaBridge:
                 driver = self._get_driver()
                 win = driver._find_main()
                 if win is None:
-                    return None
+                    # 树被微信收回去时 _find_main 直接拿不到主窗；此时读不到会话名
+                    # 不代表句柄坏了，重新物化后再读一次，别让上层白重连一轮。
+                    if not driver._revive_tree():
+                        return None
+                    win = driver._find_main()
+                    if win is None:
+                        return None
                 e = driver._chat_input(win)
+                if e is None:
+                    e = driver._chat_input_ready()
                 if e is None:
                     return None
                 return _clean_chat_name(getattr(e, "Name", "") or "")
@@ -663,7 +671,7 @@ class UiaBridge:
                 if not self.ensure():
                     return False
                 driver = self._get_driver()
-                e = driver._chat_input()
+                e = driver._chat_input_ready()
                 if e is None:
                     logger.warning("uia_bridge.send_text: 找不到聊天输入框")
                     return False
@@ -739,7 +747,7 @@ class UiaBridge:
             if not self.ensure():
                 return False
             driver = self._get_driver()
-            e = driver._chat_input()
+            e = driver._chat_input_ready()
             if e is None:
                 logger.warning("uia_bridge.send_files: 找不到聊天输入框")
                 return False

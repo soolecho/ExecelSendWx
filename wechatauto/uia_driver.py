@@ -1044,6 +1044,21 @@ class WeChatUIA:
         return _find_by(win, lambda c: (c.ControlTypeName == "EditControl"
                                         and SEARCH_EDIT_NAME not in (c.Name or "")))
 
+    def _chat_input_ready(self):
+        """取聊天输入框；控件树被微信收回去时重新物化后再取一次。
+
+        实测：微信在每次窗口激活后都会把 accessibility 状态位复位，控件树退化成
+        空壳，而 _chat_input 只查几个锚点、查不到就直接返回 None——发送流程于是
+        白失败一次（日志「找不到聊天输入框」），靠上层重试才成功。这里补一次重新
+        物化，把"读不到"和"真没有输入框"区分开。
+        """
+        e = self._chat_input()
+        if e is not None:
+            return e
+        if not self._revive_tree():
+            return None
+        return self._chat_input()
+
     def current_chat(self) -> Optional[str]:
         if self._win is not None and self._win.ClassName in CHAT_WINDOW_CLASSES:
             # 独立窗的输入控件 Name 只是「输入」，会话名称来自根窗口。
@@ -1440,6 +1455,10 @@ class WeChatUIA:
                 for _ in range(6):
                     time.sleep(0.25)
                     name = self.current_chat()
+                    if name is None:
+                        # 树被微信收回去时读不到会话名，不代表没切过去：重新物化再读。
+                        if self._revive_tree():
+                            name = self.current_chat()
                     if name and (name == chosen["name"] or name == used_kw
                                  or chosen["name"] in name):
                         return True
@@ -1478,7 +1497,7 @@ class WeChatUIA:
         self._send_attempted = False
         if not self.ensure_window():
             return False
-        e = self._chat_input()
+        e = self._chat_input_ready()
         if e is None:
             return False
         self._paste_into(e, text, clear=True)
